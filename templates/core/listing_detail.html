@@ -51,12 +51,26 @@
     </section>
 
     <section class="fb-panel">
-      <h2 class="fb-panel__title">Pickup</h2>
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+        <h2 class="fb-panel__title mb-0">Pickup</h2>
+        {% if distance_km is not None %}
+          <span class="fb-badge fb-badge--blue">{{ distance_km|floatformat:1 }} km away</span>
+        {% endif %}
+      </div>
       <dl class="fb-kv">
         <dt>Address</dt><dd>{{ listing.location_text|linebreaksbr }}</dd>
         <dt>Pickup window</dt><dd>{{ listing.pickup_window_start|date:"d M, H:i" }} to {{ listing.pickup_window_end|date:"H:i" }}</dd>
         <dt>Contact</dt><dd>{% if user.is_authenticated %}{{ listing.contact_number }}{% else %}<a href="{% url 'accounts:login' %}">Log in</a> to see the contact number{% endif %}</dd>
       </dl>
+      {% if MAPS_ENABLED and listing.hotel.has_pin %}
+        <div class="mt-3">
+          <div class="d-flex justify-content-between align-items-center mb-2">
+            <span class="small fw-bold">Pickup &amp; Destination Map</span>
+            <span id="fb-detail-route-info" class="badge bg-light text-dark border"></span>
+          </div>
+          <div id="fb-detail-map" class="fb-map" style="height:240px;"></div>
+        </div>
+      {% endif %}
       <div class="mt-3"><a class="btn btn-fb-outline btn-sm" target="_blank" rel="noopener" href="{% if listing.hotel.has_pin %}https://www.google.com/maps/dir/?api=1&destination={{ listing.hotel.latitude }},{{ listing.hotel.longitude }}{% else %}https://www.google.com/maps/search/?api=1&query={{ listing.location_text|urlencode }}{% endif %}">{% icon "route" 18 %}Directions</a></div>
     </section>
   </div>
@@ -101,9 +115,9 @@
                     <button type="button" class="btn btn-outline-secondary btn-step-down" data-target="item_qty_{{ itm.id }}">-</button>
                     <input type="number" name="item_qty_{{ itm.id }}" id="item_qty_{{ itm.id }}"
                            class="form-control text-center item-request-qty"
-                           value="0" min="0" max="{{ itm.remaining_quantity }}" step="1"
+                           value="0" min="0" max="{{ itm.remaining_quantity|floatformat:0 }}" step="1"
                            data-item-name="{{ itm.name }}" data-unit="{{ itm.unit }}">
-                    <button type="button" class="btn btn-outline-secondary btn-step-up" data-target="item_qty_{{ itm.id }}" data-max="{{ itm.remaining_quantity }}">+</button>
+                    <button type="button" class="btn btn-outline-secondary btn-step-up" data-target="item_qty_{{ itm.id }}" data-max="{{ itm.remaining_quantity|floatformat:0 }}">+</button>
                   </div>
                 </div>
               {% endfor %}
@@ -164,12 +178,26 @@
 {% endblock %}
 {% block extra_js %}
 <script src="{% static 'js/safe-until.js' %}"></script>
+{% if MAPS_ENABLED and listing.hotel.has_pin %}
+<script>
+window.FB_DETAIL_MAP = {
+  hotelLat: {{ listing.hotel.latitude }},
+  hotelLng: {{ listing.hotel.longitude }},
+  hotelName: "{{ listing.hotel.name|escapejs }}",
+  ngoLat: {% if recipient_profile and recipient_profile.has_pin %}{{ recipient_profile.latitude }}{% else %}null{% endif %},
+  ngoLng: {% if recipient_profile and recipient_profile.has_pin %}{{ recipient_profile.longitude }}{% else %}null{% endif %},
+  ngoName: "{% if recipient_profile %}{{ recipient_profile.name|escapejs }}{% endif %}"
+};
+</script>
+<script src="{% static 'js/request-status-poll.js' %}"></script>
+<script src="https://maps.googleapis.com/maps/api/js?key={{ GOOGLE_MAPS_API_KEY }}&callback=fbInitDetailMap" async defer onerror="window.fbShowMapsError && window.fbShowMapsError('Failed to load Google Maps script.')"></script>
+{% endif %}
 <script>
 document.addEventListener("DOMContentLoaded", function() {
   const inputs = document.querySelectorAll(".item-request-qty");
   const totalDisplay = document.getElementById("live-total-servings");
   const submitBtn = document.getElementById("submit-request-btn");
-  const maxAllowed = {{ max_servings|default:100 }};
+  const maxAllowed = {{ max_servings|default:0 }};
   const keyInput = document.getElementById("req_idempotency_key");
 
   if (keyInput) {
@@ -178,24 +206,32 @@ document.addEventListener("DOMContentLoaded", function() {
 
   function updateTotal() {
     let sum = 0;
+    let hasInvalid = false;
     inputs.forEach(input => {
-      let val = parseFloat(input.value) || 0;
-      if (val < 0) val = 0;
-      sum += val;
+      const raw = input.value.trim();
+      let val = raw === "" ? 0 : Number(raw);
+      const itemMax = Number(input.getAttribute("max")) || 0;
+      if (!Number.isInteger(val) || val < 0 || val > itemMax) {
+        hasInvalid = true;
+      }
+      if (val > 0) sum += val;
     });
     if (totalDisplay) {
       totalDisplay.textContent = sum;
     }
     if (submitBtn) {
-      if (sum > 0 && sum <= maxAllowed) {
+      if (hasInvalid) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Enter whole numbers within item limits';
+      } else if (sum >= 1 && sum <= maxAllowed) {
         submitBtn.disabled = false;
         submitBtn.textContent = `Send Request (${sum} servings)`;
       } else if (sum > maxAllowed) {
         submitBtn.disabled = true;
-        submitBtn.textContent = `Exceeds max (${maxAllowed})`;
+        submitBtn.textContent = `Exceeds available (${maxAllowed})`;
       } else {
         submitBtn.disabled = true;
-        submitBtn.textContent = 'Select at least 1 item';
+        submitBtn.textContent = 'Select at least 1 serving';
       }
     }
   }

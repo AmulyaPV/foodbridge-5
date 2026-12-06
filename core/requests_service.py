@@ -2,8 +2,10 @@
 cancellations, idempotency, and concurrency protection."""
 import logging
 import uuid
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 
 from core.activity import log_activity
@@ -27,14 +29,85 @@ from core.models import (
     ListingStatus,
     NotificationType,
     PickupProposal,
+    PickupRecord,
     PickupRequest,
     PickupRequestItem,
     RequestStatus,
     RequestStatusHistory,
 )
 from core.notify import notify
+from core.validators import parse_and_validate_coordinates
 
 logger = logging.getLogger(__name__)
+
+
+VALID_REQUEST_TRANSITIONS = {
+    RequestStatus.REQUESTED: {
+        RequestStatus.REVISION_PROPOSED,
+        RequestStatus.CONFIRMED,
+        RequestStatus.PARTIALLY_APPROVED,
+        RequestStatus.REJECTED,
+        RequestStatus.CANCELLED,
+        RequestStatus.EXPIRED,
+    },
+    RequestStatus.REVISION_PROPOSED: {
+        RequestStatus.CONFIRMED,
+        RequestStatus.PARTIALLY_APPROVED,
+        RequestStatus.REJECTED,
+        RequestStatus.CANCELLED,
+        RequestStatus.EXPIRED,
+    },
+    RequestStatus.CONFIRMED: {
+        RequestStatus.PICKUP_SCHEDULED,
+        RequestStatus.ON_THE_WAY,
+        RequestStatus.PICKED_UP,
+        RequestStatus.IN_TRANSIT,
+        RequestStatus.COLLECTED,
+        RequestStatus.CANCELLED,
+        RequestStatus.EXPIRED,
+    },
+    RequestStatus.PARTIALLY_APPROVED: {
+        RequestStatus.PICKUP_SCHEDULED,
+        RequestStatus.ON_THE_WAY,
+        RequestStatus.PICKED_UP,
+        RequestStatus.IN_TRANSIT,
+        RequestStatus.COLLECTED,
+        RequestStatus.CANCELLED,
+        RequestStatus.EXPIRED,
+    },
+    RequestStatus.PICKUP_SCHEDULED: {
+        RequestStatus.ON_THE_WAY,
+        RequestStatus.PICKED_UP,
+        RequestStatus.IN_TRANSIT,
+        RequestStatus.COLLECTED,
+        RequestStatus.CANCELLED,
+        RequestStatus.EXPIRED,
+    },
+    RequestStatus.ON_THE_WAY: {
+        RequestStatus.PICKED_UP,
+        RequestStatus.IN_TRANSIT,
+        RequestStatus.COLLECTED,
+        RequestStatus.CANCELLED,
+        RequestStatus.EXPIRED,
+    },
+    RequestStatus.PICKED_UP: {
+        RequestStatus.IN_TRANSIT,
+        RequestStatus.DELIVERED,
+        RequestStatus.COLLECTED,
+    },
+    RequestStatus.IN_TRANSIT: {
+        RequestStatus.DELIVERED,
+        RequestStatus.COLLECTED,
+    },
+    RequestStatus.COLLECTED: {
+        RequestStatus.IN_TRANSIT,
+        RequestStatus.DELIVERED,
+    },
+    RequestStatus.DELIVERED: set(),
+    RequestStatus.REJECTED: set(),
+    RequestStatus.CANCELLED: set(),
+    RequestStatus.EXPIRED: set(),
+}
 
 
 def _is_ngo(recipient):
@@ -60,13 +133,22 @@ def safe_until_check(listing, recipient):
     return False, minutes, source, f"About {minutes} minutes away — well within the safe window."
 
 
-def _log_status_history(request, old_status, new_status, actor=None, note=""):
+def _log_status_history(request, old_status, new_status, actor=None, note="", latitude=None, longitude=None):
+    lat = None
+    lng = None
+    if latitude is not None or longitude is not None:
+        try:
+            lat, lng = parse_and_validate_coordinates(latitude, longitude, required=False)
+        except ValidationError as exc:
+            raise FoodBridgeError(exc.message)
     RequestStatusHistory.objects.create(
         pickup_request=request,
         old_status=old_status,
         new_status=new_status,
         actor=actor,
         note=note,
+        latitude=lat,
+        longitude=lng,
     )
 
 
@@ -74,18 +156,18 @@ def _log_status_history(request, old_status, new_status, actor=None, note=""):
 def create_request(listing, recipient, amount=None, item_quantities=None, idempotency_key=None):
     """
     Creates a food-wise pickup request.
-    - item_quantities: dict of {food_item_id: requested_quantity}
-    - If item_quantities is omitted but amount is given (backwards compatibility),
-      all items or single item is populated.
-    - Idempotency: checks idempotency_key and active request from same recipient.
-    - Backend validation: non-negative quantities, at least one > 0, total <= capacity.
+    - Locks the donation row (select_for_update) for concurrency safety.
     - Pending requests NEVER consume inventory.
+    - Validates requested servings as an integer >= 1 and <= currently available servings.
     """
+    listing = FoodListing.objects.select_for_update().select_related("hotel__user").get(pk=listing.pk)
     listing.mark_expired_if_needed()
     if listing.status != ListingStatus.POSTED and not (listing.status == ListingStatus.FULFILLED and listing.servings_available > 0):
         raise FoodBridgeError("This listing is no longer accepting requests.")
     if listing.is_past_safe_until:
         raise FoodBridgeError("This food has passed its safe-until time.")
+    if listing.servings_available <= 0:
+        raise FoodBridgeError("No servings remain on this listing.")
 
     owner = {"ngo": recipient} if _is_ngo(recipient) else {"individual": recipient}
 
@@ -94,10 +176,6 @@ def create_request(listing, recipient, amount=None, item_quantities=None, idempo
         existing_req = PickupRequest.objects.filter(idempotency_key=idempotency_key).first()
         if existing_req:
             return existing_req
-
-    # If amount was passed, validate against listing available servings
-    if amount is not None and amount > listing.servings_available:
-        raise FoodBridgeError(f"Only {listing.servings_available} servings are left on this listing.")
 
     # Check if recipient already has an active request on this listing
     if PickupRequest.objects.filter(listing=listing, status__in=RequestStatus.active(), **owner).exists():
@@ -108,49 +186,88 @@ def create_request(listing, recipient, amount=None, item_quantities=None, idempo
     if blocked:
         raise FoodBridgeError(message)
 
-    # Process items and quantities
-    listing_items = {item.id: item for item in listing.items.all()}
+    # Lock and load listing food items
+    listing_items = {item.id: item for item in listing.items.select_for_update().all().order_by("id")}
     if not listing_items:
         raise FoodBridgeError("This listing has no food items.")
 
     validated_quantities = {}
-    if item_quantities:
+    if item_quantities is not None:
         for item_id_raw, qty_raw in item_quantities.items():
             try:
                 item_id = int(item_id_raw)
-                qty = Decimal(str(qty_raw or "0"))
-            except (ValueError, TypeError):
-                continue
+                qty = Decimal(str(qty_raw if qty_raw not in (None, "") else "0"))
+            except (ValueError, TypeError, InvalidOperation):
+                raise FoodBridgeError("Requested quantity must be a valid whole number.")
             if item_id not in listing_items:
                 continue
             if qty < 0:
                 raise FoodBridgeError("Requested quantity cannot be negative.")
+            if qty != qty.to_integral_value():
+                raise FoodBridgeError("Requested servings must be a whole integer.")
             item = listing_items[item_id]
             if qty > item.remaining_quantity:
                 raise FoodBridgeError(
-                    f"Requested {qty} for '{item.name}', but only {item.remaining_quantity} is currently available."
+                    f"Requested {int(qty)} for '{item.name}', but only {int(item.remaining_quantity)} is currently available."
                 )
             if qty > 0:
                 validated_quantities[item_id] = qty
     else:
-        # Legacy fallback
-        total_amount = Decimal(str(amount or "1"))
+        # Single-amount mode: strictly validate integer >= 1 and <= servings_available
+        if amount is None or isinstance(amount, bool):
+            raise FoodBridgeError("Please enter a valid number of servings (at least 1).")
+        try:
+            amount_dec = Decimal(str(amount))
+        except (ValueError, TypeError, InvalidOperation):
+            raise FoodBridgeError("Servings requested must be a valid whole integer.")
+        if amount_dec != amount_dec.to_integral_value():
+            raise FoodBridgeError("Servings requested must be a whole integer.")
+        amount_int = int(amount_dec)
+        if amount_int < 1:
+            raise FoodBridgeError("You must request at least 1 serving.")
+        if amount_int > listing.servings_available:
+            raise FoodBridgeError(f"Only {listing.servings_available} servings are left on this listing.")
+
         if len(listing_items) == 1:
             first_item = list(listing_items.values())[0]
-            if total_amount > first_item.remaining_quantity:
-                raise FoodBridgeError(f"Only {first_item.remaining_quantity} servings left on this listing.")
-            validated_quantities[first_item.id] = total_amount
+            if Decimal(amount_int) > first_item.remaining_quantity:
+                raise FoodBridgeError(f"Only {int(first_item.remaining_quantity)} servings left on this listing.")
+            validated_quantities[first_item.id] = Decimal(amount_int)
         else:
-            # Distribute proportionally
-            tot_listing = sum(item.remaining_quantity for item in listing_items.values()) or Decimal("1")
-            for item in listing_items.values():
-                item_share = (total_amount * (item.remaining_quantity / tot_listing)).quantize(Decimal("1.00"))
-                if item_share > 0:
-                    validated_quantities[item.id] = min(item_share, item.remaining_quantity)
+            # Exact integer allocation across items up to amount_int
+            remaining_to_assign = amount_int
+            items_list = [i for i in listing_items.values() if i.remaining_quantity > 0]
+            tot_listing = sum(int(item.remaining_quantity) for item in items_list) or 1
+            for idx, item in enumerate(items_list):
+                if remaining_to_assign <= 0:
+                    break
+                cap = int(item.remaining_quantity)
+                if idx == len(items_list) - 1:
+                    share = min(remaining_to_assign, cap)
+                else:
+                    share = min(cap, max(0, (amount_int * cap) // tot_listing))
+                if share > 0:
+                    validated_quantities[item.id] = Decimal(share)
+                    remaining_to_assign -= share
+            # Top up any rounding remainder
+            if remaining_to_assign > 0:
+                for item in items_list:
+                    already = int(validated_quantities.get(item.id, Decimal("0")))
+                    headroom = int(item.remaining_quantity) - already
+                    if headroom > 0:
+                        add = min(headroom, remaining_to_assign)
+                        validated_quantities[item.id] = Decimal(already + add)
+                        remaining_to_assign -= add
+                    if remaining_to_assign <= 0:
+                        break
 
     total_requested_servings = sum(validated_quantities.values())
-    if total_requested_servings <= 0:
-        raise FoodBridgeError("Please select at least one item with a quantity greater than 0.")
+    if total_requested_servings < 1:
+        raise FoodBridgeError("Please select at least 1 serving.")
+    if total_requested_servings > listing.servings_available:
+        raise FoodBridgeError(
+            f"Requested {int(total_requested_servings)} servings, but only {listing.servings_available} servings are available."
+        )
 
     # Capacity check
     if total_requested_servings > recipient.daily_capacity:
@@ -218,6 +335,9 @@ def decide_request(pickup_request_id, actor, action="approve_all", item_decision
         .get(pk=pickup_request_id)
     )
     listing = FoodListing.objects.select_for_update().get(pk=request.listing_id)
+
+    if actor is not None and actor.pk != listing.hotel.user_id and not getattr(actor, "is_admin_role", False):
+        raise PermissionDenied("Only the donating hotel can decide this request.")
 
     # Idempotency: if already decided into same state
     if action == "reject" and request.status == RequestStatus.REJECTED:
@@ -489,15 +609,28 @@ def cancel_request(pickup_request_id, actor, reason="", notify_other_side=True):
         .get(pk=pickup_request_id)
     )
 
-    if request.status == RequestStatus.COLLECTED:
-        raise FoodBridgeError("Cannot cancel a completed collection.")
+    if request.status in (
+        RequestStatus.PICKED_UP,
+        RequestStatus.IN_TRANSIT,
+        RequestStatus.COLLECTED,
+        RequestStatus.DELIVERED,
+    ) or PickupRecord.objects.filter(pickup_request=request).exists():
+        raise FoodBridgeError("Cannot cancel a completed or picked-up collection.")
     if request.status == RequestStatus.CANCELLED:
         return request  # Idempotent
 
     if request.status not in RequestStatus.active():
         raise FoodBridgeError("This request can no longer be cancelled.")
 
-    was_allocated = request.status in (RequestStatus.CONFIRMED, RequestStatus.PARTIALLY_APPROVED, RequestStatus.ON_THE_WAY)
+    if actor is not None and actor.pk not in (request.listing.hotel.user_id, request.recipient_user.pk) and not getattr(actor, "is_admin_role", False):
+        raise PermissionDenied("You do not have permission to cancel this request.")
+
+    was_allocated = request.status in (
+        RequestStatus.CONFIRMED,
+        RequestStatus.PARTIALLY_APPROVED,
+        RequestStatus.PICKUP_SCHEDULED,
+        RequestStatus.ON_THE_WAY,
+    )
     old_status = request.status
     request.status = RequestStatus.CANCELLED
     request.cancel_reason = reason[:300]
@@ -537,7 +670,7 @@ def cancel_request(pickup_request_id, actor, reason="", notify_other_side=True):
     return request
 
 
-def mark_on_the_way(pickup_request_id, actor=None, eta_minutes=None):
+def mark_on_the_way(pickup_request_id, actor=None, eta_minutes=None, latitude=None, longitude=None):
     # Support both (id, actor, eta) and (id, eta)
     if isinstance(actor, (int, str)) and eta_minutes is None:
         eta_minutes = int(actor)
@@ -549,15 +682,27 @@ def mark_on_the_way(pickup_request_id, actor=None, eta_minutes=None):
             .select_related("listing__hotel__user", "ngo__user", "individual__user")
             .get(pk=pickup_request_id)
         )
-        if request.status not in (RequestStatus.CONFIRMED, RequestStatus.PARTIALLY_APPROVED):
-            raise FoodBridgeError("Only confirmed pickups can be marked on the way.")
+        if request.status not in (
+            RequestStatus.CONFIRMED,
+            RequestStatus.PARTIALLY_APPROVED,
+            RequestStatus.PICKUP_SCHEDULED,
+        ):
+            raise FoodBridgeError("Only confirmed or scheduled pickups can be marked on the way.")
         old_status = request.status
         request.status = RequestStatus.ON_THE_WAY
         request.eta_minutes = eta_minutes
         request.on_the_way_at = timezone.now()
         request.save(update_fields=["status", "eta_minutes", "on_the_way_at"])
         user_actor = actor if getattr(actor, "is_authenticated", False) else request.recipient_user
-        _log_status_history(request, old_status, RequestStatus.ON_THE_WAY, actor=user_actor, note=f"ETA: {eta_minutes} mins")
+        _log_status_history(
+            request,
+            old_status,
+            RequestStatus.ON_THE_WAY,
+            actor=user_actor,
+            note=f"ETA: {eta_minutes} mins" if eta_minutes else "Recipient on the way",
+            latitude=latitude,
+            longitude=longitude,
+        )
 
     conv = get_or_create_request_conversation(request)
     post_system_event(conv.id, f"{request.recipient_name} is on the way (ETA: ~{eta_minutes or 30} mins).")
@@ -569,6 +714,246 @@ def mark_on_the_way(pickup_request_id, actor=None, eta_minutes=None):
         f"{request.recipient_name} is on the way to collect listing #{request.listing_id} (ETA ~{eta_minutes or 30}m).",
         link="/hotel/requests/",
     )
+    return request
+
+
+@transaction.atomic
+def confirm_pickup(pickup_request_id, actor, picked_up_servings=None, latitude=None, longitude=None, note=""):
+    """
+    Confirms physical pickup for a request atomically and idempotently.
+    - Locks PickupRequest and FoodListing with select_for_update().
+    - Creates a single PickupRecord (duplicate / double-click safe).
+    - Re-validates against available / uncollected servings.
+    - Logs RequestStatusHistory with optional real device coordinates.
+    """
+    request = (
+        PickupRequest.objects.select_for_update()
+        .select_related("listing__hotel__user", "ngo__user", "individual__user")
+        .get(pk=pickup_request_id)
+    )
+    listing = FoodListing.objects.select_for_update().get(pk=request.listing_id)
+
+    if actor is None or (actor.pk != listing.hotel.user_id and not getattr(actor, "is_admin_role", False)):
+        raise PermissionDenied("Only the donating hotel can confirm a pickup.")
+
+    # Idempotency check
+    existing_pickup = PickupRecord.objects.filter(pickup_request=request).first()
+    if existing_pickup is not None:
+        return request
+
+    if request.status in (RequestStatus.REJECTED, RequestStatus.CANCELLED, RequestStatus.EXPIRED):
+        raise FoodBridgeError("Cannot confirm pickup for a closed or cancelled request.")
+    if listing.is_past_safe_until:
+        raise FoodBridgeError("This food has passed its safe-until time.")
+
+    req_items = list(request.items.select_for_update().select_related("food_item"))
+    # Allocate items now if request has not been allocated yet (e.g. direct pickup confirmation)
+    currently_allocated = sum(item.final_allocated_quantity for item in req_items)
+    if currently_allocated == 0:
+        for item in req_items:
+            if item.requested_quantity > item.food_item.remaining_quantity:
+                raise FoodBridgeError(
+                    f"Availability changed for '{item.food_item.name}': requested {int(item.requested_quantity)}, "
+                    f"but only {int(item.food_item.remaining_quantity)} remain."
+                )
+        for item in req_items:
+            allocate_item_quantity(item.id, item.requested_quantity, actor=actor, note="Allocated on pickup confirmation")
+            item.proposed_quantity = item.requested_quantity
+            item.status = ItemRequestStatus.APPROVED
+            item.save(update_fields=["proposed_quantity", "status", "updated_at"])
+        request.was_approved = True
+        request.approved_at = request.approved_at or timezone.now()
+        request.refresh_from_db()
+
+    qty_to_confirm = picked_up_servings if picked_up_servings is not None else (
+        request.allocated_servings or int(request.total_allocated_servings) or request.amount
+    )
+    if qty_to_confirm < 1:
+        raise FoodBridgeError("Picked up servings must be at least 1.")
+    if listing.picked_up_servings + qty_to_confirm > listing.total_servings:
+        raise FoodBridgeError(
+            f"Cannot confirm {qty_to_confirm} servings: only {listing.uncollected_servings} uncollected servings remain."
+        )
+
+    now = timezone.now()
+    old_status = request.status
+    PickupRecord.objects.create(
+        donation=listing,
+        pickup_request=request,
+        ngo=request.ngo,
+        individual=request.individual,
+        picked_up_servings=qty_to_confirm,
+        confirmed_at=now,
+        confirmed_by=actor,
+    )
+
+    total_picked = PickupRecord.objects.filter(donation=listing).aggregate(total=Sum("picked_up_servings"))["total"] or 0
+    listing.picked_up_servings = min(total_picked, listing.total_servings)
+    if listing.servings_available == 0 and listing.status == ListingStatus.POSTED:
+        listing.status = ListingStatus.FULFILLED
+    listing.save(update_fields=["picked_up_servings", "status"])
+
+    request.status = RequestStatus.PICKED_UP
+    request.collected_at = now
+    if not request.allocated_servings:
+        request.allocated_servings = qty_to_confirm
+    request.save(update_fields=["status", "collected_at", "allocated_servings", "was_approved", "approved_at"])
+
+    _log_status_history(
+        request,
+        old_status,
+        RequestStatus.PICKED_UP,
+        actor=actor,
+        note=note or f"Pickup confirmed ({qty_to_confirm} servings)",
+        latitude=latitude,
+        longitude=longitude,
+    )
+    log_activity(actor, "pickup.picked_up", f"Confirmed pickup of {qty_to_confirm} servings for request #{request.pk}", request)
+
+    conv = get_or_create_request_conversation(request)
+    post_system_event(conv.id, f"Pickup confirmed for {qty_to_confirm} servings.")
+    notify(
+        request.recipient_user,
+        NotificationType.PICKED_UP,
+        f"Pickup confirmed at {listing.hotel.name} ({qty_to_confirm} servings).",
+        link="/ngo/requests/",
+    )
+    return request
+
+
+@transaction.atomic
+def transition_request_status(
+    pickup_request_id,
+    new_status,
+    actor,
+    note="",
+    latitude=None,
+    longitude=None,
+    eta_minutes=None,
+    scheduled_pickup_at=None,
+):
+    """
+    Validated status transition for pickup & delivery tracking.
+    Enforces permissions, transition rules, and creates a RequestStatusHistory record
+    with real device coordinates (when provided).
+    """
+    request = (
+        PickupRequest.objects.select_for_update()
+        .select_related("listing__hotel__user", "ngo__user", "individual__user")
+        .get(pk=pickup_request_id)
+    )
+    if actor is None or not getattr(actor, "is_authenticated", False):
+        raise PermissionDenied("Authentication required.")
+
+    is_hotel = actor.pk == request.listing.hotel.user_id
+    is_recipient = actor.pk == request.recipient_user.pk
+    is_admin = getattr(actor, "is_admin_role", False)
+    if not (is_hotel or is_recipient or is_admin):
+        raise PermissionDenied("You do not have permission to update this pickup request.")
+
+    if new_status not in RequestStatus.values:
+        raise FoodBridgeError(f"Unknown status '{new_status}'.")
+
+    # Idempotent if already in target status
+    if request.status == new_status:
+        return request
+
+    allowed_targets = VALID_REQUEST_TRANSITIONS.get(request.status, set())
+    if new_status not in allowed_targets:
+        raise FoodBridgeError(
+            f"Cannot transition from {request.get_status_display()} to {RequestStatus(new_status).label}."
+        )
+
+    # Role-based transition permissions
+    if new_status in (RequestStatus.CONFIRMED, RequestStatus.REJECTED) and not (is_hotel or is_admin):
+        raise PermissionDenied("Only the donor hotel can accept or reject requests.")
+    if new_status in (RequestStatus.PICKED_UP, RequestStatus.COLLECTED) and not (is_hotel or is_admin):
+        raise PermissionDenied("Only the donor hotel can confirm physical pickup.")
+    if new_status in (RequestStatus.ON_THE_WAY, RequestStatus.IN_TRANSIT, RequestStatus.DELIVERED) and not (
+        is_recipient or is_admin
+    ):
+        raise PermissionDenied("Only the assigned recipient can update transit and delivery status.")
+
+    if new_status == RequestStatus.CONFIRMED:
+        return decide_request(request.pk, actor, action="approve_all")
+    if new_status == RequestStatus.REJECTED:
+        return decide_request(request.pk, actor, action="reject", reason=note or "Declined by donor")
+    if new_status == RequestStatus.CANCELLED:
+        return cancel_request(request.pk, actor, reason=note or "Cancelled")
+    if new_status == RequestStatus.PICKED_UP:
+        return confirm_pickup(request.pk, actor, latitude=latitude, longitude=longitude, note=note)
+
+    old_status = request.status
+    now = timezone.now()
+    fields = ["status"]
+    request.status = new_status
+
+    if new_status == RequestStatus.PICKUP_SCHEDULED and scheduled_pickup_at:
+        request.scheduled_pickup_at = scheduled_pickup_at
+        fields.append("scheduled_pickup_at")
+    if new_status in (RequestStatus.ON_THE_WAY, RequestStatus.IN_TRANSIT):
+        if eta_minutes is not None:
+            request.eta_minutes = eta_minutes
+            fields.append("eta_minutes")
+        if not request.on_the_way_at:
+            request.on_the_way_at = now
+            fields.append("on_the_way_at")
+    if new_status == RequestStatus.DELIVERED and not request.collected_at:
+        request.collected_at = now
+        fields.append("collected_at")
+
+    request.save(update_fields=fields)
+    _log_status_history(
+        request,
+        old_status,
+        new_status,
+        actor=actor,
+        note=note or f"Status updated to {RequestStatus(new_status).label}",
+        latitude=latitude,
+        longitude=longitude,
+    )
+
+    # Update or close tracking session if real coordinates or terminal state
+    if latitude is not None and longitude is not None and new_status in (
+        RequestStatus.ON_THE_WAY,
+        RequestStatus.IN_TRANSIT,
+        RequestStatus.PICKUP_SCHEDULED,
+    ):
+        from core.tracking_service import start_tracking_session, update_tracking_location
+
+        try:
+            if is_recipient:
+                start_tracking_session(request.pk, actor)
+                update_tracking_location(request.pk, actor, latitude, longitude)
+        except Exception:
+            pass
+
+    if new_status == RequestStatus.DELIVERED:
+        from core.tracking_service import stop_tracking_session
+
+        try:
+            stop_tracking_session(request.pk, actor, reason="completed")
+        except Exception:
+            pass
+
+    conv = get_or_create_request_conversation(request)
+    post_system_event(conv.id, f"{actor.display_name} updated status to {RequestStatus(new_status).label}.")
+
+    target_user = request.recipient_user if is_hotel else request.listing.hotel.user
+    target_link = "/ngo/requests/" if is_hotel else "/hotel/requests/"
+    notif_kind = {
+        RequestStatus.PICKUP_SCHEDULED: NotificationType.PICKUP_SCHEDULE,
+        RequestStatus.ON_THE_WAY: NotificationType.ON_THE_WAY,
+        RequestStatus.IN_TRANSIT: NotificationType.IN_TRANSIT,
+        RequestStatus.DELIVERED: NotificationType.DELIVERED,
+    }.get(new_status, NotificationType.CONFIRMED)
+    notify(
+        target_user,
+        notif_kind,
+        f"Request #{request.pk} is now {RequestStatus(new_status).label}.",
+        link=target_link,
+    )
+    log_activity(actor, f"request.{new_status}", f"Request #{request.pk} -> {new_status}", request)
     return request
 
 

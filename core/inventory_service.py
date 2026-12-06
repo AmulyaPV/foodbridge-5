@@ -72,6 +72,7 @@ def get_listing_inventory(listing):
         "total_allocated": total_allocated,
         "total_remaining": total_remaining,
         "servings_available": int(total_remaining),
+        "picked_up_servings": getattr(listing, "picked_up_servings", 0),
         "status": inventory_status,
         "status_display": status_display,
         "items": items_data,
@@ -138,8 +139,14 @@ def allocate_item_quantity(request_item_id, quantity_to_allocate, actor=None, no
     req_item.final_allocated_quantity = qty
     req_item.save(update_fields=["final_allocated_quantity", "updated_at"])
 
+    # Keep PickupRequest.allocated_servings in sync
+    pickup_request = req_item.pickup_request
+    total_req_alloc = sum(i.final_allocated_quantity for i in pickup_request.items.all())
+    pickup_request.allocated_servings = int(total_req_alloc)
+    pickup_request.save(update_fields=["allocated_servings"])
+
     # Update listing servings_available
-    _sync_listing_availability(req_item.pickup_request.listing_id)
+    _sync_listing_availability(pickup_request.listing_id)
 
     return alloc_record
 
@@ -193,18 +200,32 @@ def restore_item_quantity(request_item_id, actor=None, note=""):
     req_item.final_allocated_quantity = Decimal("0")
     req_item.save(update_fields=["final_allocated_quantity", "updated_at"])
 
-    _sync_listing_availability(req_item.pickup_request.listing_id)
+    pickup_request = req_item.pickup_request
+    total_req_alloc = sum(i.final_allocated_quantity for i in pickup_request.items.all())
+    pickup_request.allocated_servings = int(total_req_alloc)
+    pickup_request.save(update_fields=["allocated_servings"])
+
+    _sync_listing_availability(pickup_request.listing_id)
 
     return restore_record
 
 
 def _sync_listing_availability(listing_id):
-    """Recalculates listing.servings_available based on sum of remaining item quantities."""
+    """Recalculates listing.servings_available and picked_up_servings."""
+    from core.models import PickupRecord
+
     listing = FoodListing.objects.select_for_update().get(pk=listing_id)
     total_remaining = sum(item.remaining_quantity for item in listing.items.all())
-    listing.servings_available = int(total_remaining)
+    avail = max(0, min(int(total_remaining), listing.total_servings))
+    picked_up = (
+        PickupRecord.objects.filter(donation_id=listing_id).aggregate(total=Sum("picked_up_servings"))["total"] or 0
+    )
+    picked_up = max(0, min(int(picked_up), listing.total_servings))
+
+    listing.servings_available = avail
+    listing.picked_up_servings = picked_up
     if listing.servings_available == 0 and listing.status == ListingStatus.POSTED:
         listing.status = ListingStatus.FULFILLED
     elif listing.servings_available > 0 and listing.status == ListingStatus.FULFILLED:
         listing.status = ListingStatus.POSTED
-    listing.save(update_fields=["servings_available", "status"])
+    listing.save(update_fields=["servings_available", "picked_up_servings", "status"])

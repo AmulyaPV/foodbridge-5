@@ -1,0 +1,359 @@
+"""Tests for Maps/location validation, status tracking transitions,
+serving quantity rules, duplicate pickup prevention, concurrency, and dashboard accuracy."""
+from decimal import Decimal
+import json
+import threading
+from django.core.exceptions import PermissionDenied
+from django.db import IntegrityError, OperationalError, connection, transaction
+from django.test import Client, TestCase, TransactionTestCase, override_settings
+from django.urls import reverse
+from django.utils import timezone
+
+from console import reports
+from core.exceptions import FoodBridgeError
+from core.handover_service import confirm_handover, derive_code
+from core.listings_service import create_listing
+from core.models import (
+    FoodListing,
+    ListingStatus,
+    PickupRecord,
+    PickupRequest,
+    RequestStatus,
+    RequestStatusHistory,
+)
+from core.requests_service import (
+    confirm_pickup,
+    confirm_request,
+    create_request,
+    decide_request,
+    respond_to_proposal,
+    transition_request_status,
+)
+from core.testing import create_hotel, create_ngo
+
+
+def _make_listing(hotel, total=100, items=None):
+    now = timezone.now()
+    if items is None:
+        items = [{"name": "Veg Pulao", "category": "veg", "quantity": total, "unit": "servings"}]
+    return create_listing(
+        hotel=hotel.profile,
+        total_servings=total,
+        pickup_window_start=now + timezone.timedelta(minutes=5),
+        pickup_window_end=now + timezone.timedelta(hours=3),
+        safe_until=now + timezone.timedelta(hours=5),
+        items_data=items,
+        photo_files=[],
+    )
+
+
+class QuantityAndPickupRulesTests(TestCase):
+    def setUp(self):
+        self.hotel = create_hotel(approved=True)
+        self.ngo_a = create_ngo(approved=True, capacity=200)
+        self.ngo_b = create_ngo(approved=True, capacity=200)
+
+    def test_worked_example_partial_pickups_and_visibility(self):
+        """Total 100 -> NGO A requests 60 & picks up 60 -> remaining 40 -> NGO B 41 rejected -> NGO B 40 -> remaining 0."""
+        listing = _make_listing(self.hotel, total=100)
+
+        # 1. NGO A requests 60 -> submitting does NOT reduce available quantity
+        req_a = create_request(listing, self.ngo_a.profile, amount=60)
+        listing.refresh_from_db()
+        self.assertEqual(listing.servings_available, 100)
+        self.assertEqual(listing.picked_up_servings, 0)
+
+        # 2. Hotel approves & NGO A picks up 60
+        confirm_request(req_a.pk, self.hotel)
+        code_a = derive_code(req_a.pk, req_a.handover.salt)
+        confirm_handover(req_a.pk, code_a, self.hotel)
+
+        listing.refresh_from_db()
+        self.assertEqual(listing.picked_up_servings, 60)
+        self.assertEqual(listing.servings_available, 40)
+        self.assertEqual(listing.uncollected_servings, 40)
+        self.assertEqual(listing.status, ListingStatus.POSTED)
+        self.assertEqual(PickupRecord.objects.filter(donation=listing).count(), 1)
+
+        # Donation stays visible on NGO dashboard when remaining > 0
+        ngo_b_client = Client()
+        ngo_b_client.force_login(self.ngo_b)
+        dash = ngo_b_client.get(reverse("core:ngo_dashboard"))
+        self.assertIn(listing, dash.context["listings"])
+
+        # 3. NGO B requesting 41 is rejected
+        with self.assertRaises(FoodBridgeError):
+            create_request(listing, self.ngo_b.profile, amount=41)
+
+        # 4. NGO B requests 40 and picks up 40 -> remaining 0 & hidden
+        req_b = create_request(listing, self.ngo_b.profile, amount=40)
+        confirm_request(req_b.pk, self.hotel)
+        code_b = derive_code(req_b.pk, req_b.handover.salt)
+        confirm_handover(req_b.pk, code_b, self.hotel)
+
+        listing.refresh_from_db()
+        self.assertEqual(listing.picked_up_servings, 100)
+        self.assertEqual(listing.servings_available, 0)
+        self.assertEqual(listing.uncollected_servings, 0)
+        self.assertEqual(listing.status, ListingStatus.FULFILLED)
+
+        dash_after = ngo_b_client.get(reverse("core:ngo_dashboard"))
+        self.assertNotIn(listing, dash_after.context["listings"])
+
+    def test_invalid_requested_servings_rejected(self):
+        listing = _make_listing(self.hotel, total=50)
+        for bad in (0, -3, 2.5, "abc", None):
+            with self.assertRaises(FoodBridgeError):
+                create_request(listing, self.ngo_a.profile, amount=bad)
+
+        # HTTP endpoint also rejects 0 and negative
+        client = Client()
+        client.force_login(self.ngo_a)
+        resp = client.post(reverse("core:request_create", args=[listing.pk]), {"amount": "0"}, follow=True)
+        self.assertEqual(PickupRequest.objects.count(), 0)
+        self.assertContains(resp, "at least 1")
+
+    def test_multiple_pending_requests_revalidated_at_confirmation(self):
+        listing = _make_listing(self.hotel, total=100)
+        req_a = create_request(listing, self.ngo_a.profile, amount=60)
+        req_b = create_request(listing, self.ngo_b.profile, amount=60)
+
+        # Neither pending request reduced availability
+        listing.refresh_from_db()
+        self.assertEqual(listing.servings_available, 100)
+
+        # Confirm NGO A -> 40 left
+        confirm_request(req_a.pk, self.hotel)
+        confirm_handover(req_a.pk, derive_code(req_a.pk, req_a.handover.salt), self.hotel)
+
+        # Confirming NGO B for 60 must fail because only 40 remain
+        with self.assertRaises(FoodBridgeError):
+            confirm_request(req_b.pk, self.hotel)
+
+    def test_duplicate_pickup_confirmation_is_idempotent(self):
+        listing = _make_listing(self.hotel, total=50)
+        req = create_request(listing, self.ngo_a.profile, amount=20)
+        confirm_request(req.pk, self.hotel)
+
+        confirm_pickup(req.pk, self.hotel)
+        confirm_pickup(req.pk, self.hotel)  # Duplicate call / double-click
+
+        listing.refresh_from_db()
+        self.assertEqual(PickupRecord.objects.filter(pickup_request=req).count(), 1)
+        self.assertEqual(listing.picked_up_servings, 20)
+
+    def test_db_check_constraint_blocks_over_picked_up_or_negative_available(self):
+        listing = _make_listing(self.hotel, total=10)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                FoodListing.objects.filter(pk=listing.pk).update(picked_up_servings=11)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                FoodListing.objects.filter(pk=listing.pk).update(servings_available=11)
+
+
+class ConcurrencyPickupTests(TransactionTestCase):
+    def test_competing_confirmations_and_pickups_cannot_overallocate(self):
+        hotel = create_hotel(approved=True)
+        ngo_a = create_ngo(approved=True, capacity=100)
+        ngo_b = create_ngo(approved=True, capacity=100)
+        listing = _make_listing(hotel, total=50)
+
+        req_a = create_request(listing, ngo_a.profile, amount=40)
+        req_b = create_request(listing, ngo_b.profile, amount=40)
+
+        # Competing confirmations: first wins, second is rejected without over-allocation
+        confirm_request(req_a.pk, hotel)
+        with self.assertRaises(FoodBridgeError):
+            confirm_request(req_b.pk, hotel)
+
+        # Threaded contention check (with SQLite lock handling)
+        errors = []
+        successes = []
+
+        def worker(req_id):
+            try:
+                confirm_pickup(req_id, hotel)
+                successes.append(req_id)
+            except (FoodBridgeError, OperationalError) as exc:
+                errors.append(str(exc))
+            finally:
+                connection.close()
+
+        t1 = threading.Thread(target=worker, args=(req_a.pk,))
+        t2 = threading.Thread(target=worker, args=(req_b.pk,))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        listing.refresh_from_db()
+        self.assertLessEqual(len(successes), 1)
+        self.assertEqual(listing.servings_available, 10)
+        self.assertLessEqual(listing.picked_up_servings, 40)
+
+
+class StatusTrackingAndPermissionsTests(TestCase):
+    def setUp(self):
+        self.hotel = create_hotel(approved=True)
+        self.other_hotel = create_hotel(approved=True)
+        self.ngo = create_ngo(approved=True, capacity=100)
+        self.other_ngo = create_ngo(approved=True, capacity=100)
+        self.listing = _make_listing(self.hotel, total=40)
+        self.req = create_request(self.listing, self.ngo.profile, amount=15)
+
+    def test_full_status_flow_creates_tracking_records_with_real_or_null_coords(self):
+        # Requested -> Confirmed -> Pickup Scheduled -> Picked Up -> In Transit -> Delivered
+        transition_request_status(self.req.pk, RequestStatus.CONFIRMED, self.hotel, note="Accepted")
+        transition_request_status(
+            self.req.pk,
+            RequestStatus.PICKUP_SCHEDULED,
+            self.ngo,
+            note="Scheduled 5 PM",
+            latitude=12.9718,
+            longitude=77.5949,
+        )
+        transition_request_status(self.req.pk, RequestStatus.PICKED_UP, self.hotel, note="Picked up at gate")
+        transition_request_status(
+            self.req.pk,
+            RequestStatus.IN_TRANSIT,
+            self.ngo,
+            note="On highway",
+            latitude=12.9750,
+            longitude=77.6000,
+        )
+        transition_request_status(self.req.pk, RequestStatus.DELIVERED, self.ngo, note="Delivered to shelter")
+
+        self.req.refresh_from_db()
+        self.assertEqual(self.req.status, RequestStatus.DELIVERED)
+        history = list(RequestStatusHistory.objects.filter(pickup_request=self.req).order_by("created_at", "id"))
+        statuses = [h.new_status for h in history]
+        self.assertEqual(
+            statuses,
+            [
+                RequestStatus.REQUESTED,
+                RequestStatus.CONFIRMED,
+                RequestStatus.PICKUP_SCHEDULED,
+                RequestStatus.PICKED_UP,
+                RequestStatus.IN_TRANSIT,
+                RequestStatus.DELIVERED,
+            ],
+        )
+        # Coordinates are only stored when provided, never invented
+        self.assertIsNone(history[1].latitude)
+        self.assertEqual(history[2].latitude, 12.9718)
+        self.assertIsNone(history[3].latitude)
+        self.assertEqual(history[4].latitude, 12.9750)
+        self.assertIsNone(history[5].latitude)
+
+    def test_invalid_status_transitions_rejected(self):
+        with self.assertRaises(FoodBridgeError):
+            transition_request_status(self.req.pk, RequestStatus.DELIVERED, self.ngo)
+        with self.assertRaises(FoodBridgeError):
+            transition_request_status(self.req.pk, RequestStatus.PICKED_UP, self.hotel)
+
+    def test_permissions_enforced_for_status_updates_and_polling(self):
+        # Other hotel / other NGO blocked
+        with self.assertRaises(PermissionDenied):
+            transition_request_status(self.req.pk, RequestStatus.CONFIRMED, self.other_hotel)
+        with self.assertRaises(PermissionDenied):
+            transition_request_status(self.req.pk, RequestStatus.CONFIRMED, self.ngo)
+
+        confirm_request(self.req.pk, self.hotel)
+
+        # HTTP polling permissions
+        other_client = Client()
+        other_client.force_login(self.other_ngo)
+        self.assertEqual(other_client.get(reverse("core:api_tracking_status", args=[self.req.pk])).status_code, 403)
+
+        ngo_client = Client()
+        ngo_client.force_login(self.ngo)
+        res = ngo_client.get(reverse("core:api_tracking_status", args=[self.req.pk]))
+        self.assertEqual(res.status_code, 200)
+        payload = res.json()
+        self.assertFalse(payload["has_live_location"])
+        self.assertIsNone(payload["latitude"])
+        self.assertGreaterEqual(len(payload["timeline"]), 2)
+
+
+class LocationAndDashboardAccuracyTests(TestCase):
+    def setUp(self):
+        self.hotel = create_hotel(approved=True)
+        self.ngo = create_ngo(approved=True, capacity=100)
+
+    def test_ngo_location_manage_saves_and_validates_coordinates(self):
+        client = Client()
+        client.force_login(self.ngo)
+        self.assertEqual(client.get(reverse("core:ngo_location_manage")).status_code, 200)
+
+        # Out-of-range latitude rejected
+        client.post(
+            reverse("core:ngo_location_manage"),
+            {"address": "Test Rd", "latitude": "120.5", "longitude": "77.5"},
+        )
+        self.ngo.profile.refresh_from_db()
+        self.assertNotEqual(self.ngo.profile.latitude, 120.5)
+
+        # Partial coordinates rejected
+        client.post(
+            reverse("core:ngo_location_manage"),
+            {"address": "Test Rd", "latitude": "12.95", "longitude": ""},
+        )
+        self.ngo.profile.refresh_from_db()
+        self.assertNotEqual(self.ngo.profile.latitude, 12.95)
+
+        # Valid coordinates saved
+        resp = client.post(
+            reverse("core:ngo_location_manage"),
+            {"address": "12 Richmond Rd", "service_area": "Central", "latitude": "12.9650", "longitude": "77.6010"},
+        )
+        self.assertRedirects(resp, reverse("core:ngo_dashboard"))
+        self.ngo.profile.refresh_from_db()
+        self.assertEqual(self.ngo.profile.latitude, 12.9650)
+        self.assertEqual(self.ngo.profile.longitude, 77.6010)
+
+    @override_settings(GOOGLE_MAPS_API_KEY="", GOOGLE_MAPS_BROWSER_API_KEY="")
+    def test_missing_maps_key_renders_friendly_fallback(self):
+        hotel_client = Client()
+        hotel_client.force_login(self.hotel)
+        resp = hotel_client.get(reverse("core:hotel_location_manage"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "GOOGLE_MAPS_API_KEY")
+
+        ngo_client = Client()
+        ngo_client.force_login(self.ngo)
+        resp_ngo = ngo_client.get(reverse("core:ngo_location_manage"))
+        self.assertEqual(resp_ngo.status_code, 200)
+        self.assertContains(resp_ngo, "GOOGLE_MAPS_API_KEY")
+
+    def test_dashboard_accuracy_after_partial_approval_and_pickup(self):
+        listing = _make_listing(self.hotel, total=100)
+        item = listing.items.first()
+        # NGO requests 50, hotel proposes 20, NGO accepts 20, and picks up 20
+        req = create_request(listing, self.ngo.profile, item_quantities={item.id: 50})
+        req_item = req.items.first()
+        decide_request(
+            req.pk,
+            self.hotel,
+            action="partial_decide",
+            item_decisions={req_item.id: {"action": "propose", "quantity": 20}},
+        )
+        respond_to_proposal(req.pk, self.ngo, accept=True)
+        confirm_handover(req.pk, derive_code(req.pk, req.handover.salt), self.hotel)
+
+        hotel_client = Client()
+        hotel_client.force_login(self.hotel)
+        dash = hotel_client.get(reverse("core:hotel_dashboard"))
+        self.assertEqual(dash.context["collected_servings"], 20)
+        self.assertEqual(dash.context["servings_on_offer"], 80)
+        self.assertEqual(dash.context["total_donated_servings"], 100)
+
+        ngo_client = Client()
+        ngo_client.force_login(self.ngo)
+        my_req = ngo_client.get(reverse("core:my_requests"))
+        self.assertEqual(my_req.context["collected_servings"], 20)
+
+        rep = reports.summary()
+        self.assertEqual(rep["servings_redistributed"], 20)
+        self.assertEqual(rep["servings_allocated"], 20)
+        self.assertEqual(rep["servings_remaining"], 80)

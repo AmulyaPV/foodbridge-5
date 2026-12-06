@@ -4,7 +4,15 @@
 {% block content %}
 <div class="fb-page__head">
   <div><h1>Food available now</h1><p class="fb-lede">{{ listings|length }} listing{{ listings|length|pluralize }}{% if filter_count %} match your filters{% endif %}, sorted {% for v, l in sort_choices %}{% if v == sort %}{{ l|lower }}{% endif %}{% endfor %}.</p></div>
+  <a href="{% url 'core:ngo_location_manage' %}" class="btn btn-fb-outline btn-sm">{% icon "pin" 16 %}{% if profile.has_pin %}Saved location set{% else %}Set saved location{% endif %}</a>
 </div>
+{% if not profile.has_pin %}
+  <div class="fb-callout mb-3">
+    <b>Set your saved destination location</b>
+    Confirm your location pin so donors can see your destination and distances are accurate.
+    <a href="{% url 'core:ngo_location_manage' %}" class="ms-2 fw-bold">Set location pin &rarr;</a>
+  </div>
+{% endif %}
 {% if first_look_note %}<div class="fb-callout fb-callout--leaf mb-3"><b>First look</b>Some of these were matched to you before anyone else can see them. You have a few minutes.</div>{% endif %}
 
 <details class="fb-filters" {% if filter_count %}open{% endif %}>
@@ -35,7 +43,9 @@
     {% endif %}
   </div>
   {% if MAPS_ENABLED %}
-  <div class="col-lg-5 d-none d-lg-block"><div id="fb-listings-map" class="fb-map" style="height:70vh;position:sticky;top:5rem"></div></div>
+  <div class="col-lg-5"><div id="fb-listings-map" class="fb-map" style="height:clamp(260px, 55vh, 520px);position:sticky;top:5rem"></div></div>
+  {% else %}
+  <div class="col-12"><p class="fb-map-note mb-0">Map preview unavailable (<code>GOOGLE_MAPS_API_KEY</code> is not configured). You can still filter and request all live listings.</p></div>
   {% endif %}
 </div>
 {% endblock %}
@@ -43,11 +53,12 @@
 <script src="{% static 'js/safe-until.js' %}"></script>
 {% if MAPS_ENABLED %}
   <script>
+    window.FB_NGO_PIN = {% if profile.has_pin %}{name: "{{ profile.name|escapejs }}", lat: {{ profile.latitude }}, lng: {{ profile.longitude }}}{% else %}null{% endif %};
     window.FB_LISTINGS = [
-      {% for listing in listings %}{% if listing.hotel.has_pin %}{name: "{{ listing.hotel.name|escapejs }}", lat: {{ listing.hotel.latitude }}, lng: {{ listing.hotel.longitude }}, url: "{% url 'core:listing_detail' listing.pk %}"},{% endif %}{% endfor %}
+      {% for listing in listings %}{% if listing.hotel.has_pin %}{name: "{{ listing.hotel.name|escapejs }}", lat: {{ listing.hotel.latitude }}, lng: {{ listing.hotel.longitude }}, servings: {{ listing.servings_available }}, url: "{% url 'core:listing_detail' listing.pk %}"},{% endif %}{% endfor %}
     ];
   </script>
   <script src="{% static 'js/listings-map.js' %}"></script>
-  <script src="https://maps.googleapis.com/maps/api/js?key={{ GOOGLE_MAPS_API_KEY }}&callback=fbInitListingsMap" async defer></script>
+  <script src="https://maps.googleapis.com/maps/api/js?key={{ GOOGLE_MAPS_API_KEY }}&callback=fbInitListingsMap" async defer onerror="window.fbShowMapsError && window.fbShowMapsError('Failed to load Google Maps script.')"></script>
 {% endif %}
 {% endblock %}

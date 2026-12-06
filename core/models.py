@@ -1,6 +1,6 @@
 """The shared FoodBridge domain: listings, requests, needs, notifications, activity."""
 from django.conf import settings
-from django.core.validators import MinValueValidator
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.utils import timezone
 
@@ -71,6 +71,7 @@ class FoodListing(models.Model):
     )
     total_servings = models.PositiveIntegerField(validators=[MinValueValidator(1)])
     servings_available = models.PositiveIntegerField()
+    picked_up_servings = models.PositiveIntegerField(default=0)
     pickup_window_start = models.DateTimeField()
     pickup_window_end = models.DateTimeField()
     safe_until = models.DateTimeField(help_text="When this food stops being safe to eat")
@@ -83,6 +84,19 @@ class FoodListing(models.Model):
         ordering = ["-created_at"]
         indexes = [
             models.Index(fields=["status", "safe_until"], name="listing_status_safe_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(total_servings__gte=1), name="listing_total_servings_gte_1"),
+            models.CheckConstraint(condition=models.Q(servings_available__gte=0), name="listing_servings_available_gte_0"),
+            models.CheckConstraint(
+                condition=models.Q(servings_available__lte=models.F("total_servings")),
+                name="listing_servings_available_lte_total",
+            ),
+            models.CheckConstraint(condition=models.Q(picked_up_servings__gte=0), name="listing_picked_up_gte_0"),
+            models.CheckConstraint(
+                condition=models.Q(picked_up_servings__lte=models.F("total_servings")),
+                name="listing_picked_up_lte_total",
+            ),
         ]
 
     def __str__(self):
@@ -125,6 +139,16 @@ class FoodListing(models.Model):
         return self.servings_available == 0
 
     @property
+    def remaining_servings(self):
+        """Remaining servings available to request/allocate."""
+        return self.servings_available
+
+    @property
+    def uncollected_servings(self):
+        """Servings donated minus servings physically picked up."""
+        return max(0, self.total_servings - self.picked_up_servings)
+
+    @property
     def display_status(self):
         """(key, label) using the words in the project report: available, partially_allocated, requested, confirmed,
         collected or expired (plus cancelled / removed for listings that were taken down)."""
@@ -134,8 +158,18 @@ class FoodListing(models.Model):
             return "cancelled", "Cancelled"
         reqs = list(self.requests.all())
         pending = any(r.status in (RequestStatus.REQUESTED, RequestStatus.REVISION_PROPOSED) for r in reqs)
-        live = any(r.status in (RequestStatus.CONFIRMED, RequestStatus.PARTIALLY_APPROVED, RequestStatus.ON_THE_WAY) for r in reqs)
-        collected = any(r.status == RequestStatus.COLLECTED for r in reqs)
+        live = any(
+            r.status in (
+                RequestStatus.CONFIRMED,
+                RequestStatus.PARTIALLY_APPROVED,
+                RequestStatus.PICKUP_SCHEDULED,
+                RequestStatus.PICKED_UP,
+                RequestStatus.ON_THE_WAY,
+                RequestStatus.IN_TRANSIT,
+            )
+            for r in reqs
+        )
+        collected = any(r.status in (RequestStatus.COLLECTED, RequestStatus.DELIVERED) for r in reqs)
         if self.status == ListingStatus.EXPIRED or (self.status == ListingStatus.POSTED and self.is_past_safe_until):
             return ("collected", "Collected") if collected and self.servings_available == 0 else ("expired", "Expired")
         if self.status == ListingStatus.FULFILLED or self.is_fully_allocated:
@@ -262,15 +296,28 @@ class RequestStatus(models.TextChoices):
     REVISION_PROPOSED = "revision_proposed", "Revision Proposed"
     PARTIALLY_APPROVED = "partially_approved", "Partially Approved"
     CONFIRMED = "confirmed", "Confirmed"
-    REJECTED = "rejected", "Rejected"
+    PICKUP_SCHEDULED = "pickup_scheduled", "Pickup Scheduled"
+    PICKED_UP = "picked_up", "Picked Up"
     ON_THE_WAY = "on_the_way", "On the way"
+    IN_TRANSIT = "in_transit", "In Transit"
     COLLECTED = "collected", "Collected"
+    DELIVERED = "delivered", "Delivered"
+    REJECTED = "rejected", "Rejected"
     CANCELLED = "cancelled", "Cancelled"
     EXPIRED = "expired", "Expired"
 
     @classmethod
     def active(cls):
-        return [cls.REQUESTED, cls.REVISION_PROPOSED, cls.PARTIALLY_APPROVED, cls.CONFIRMED, cls.ON_THE_WAY]
+        return [
+            cls.REQUESTED,
+            cls.REVISION_PROPOSED,
+            cls.PARTIALLY_APPROVED,
+            cls.CONFIRMED,
+            cls.PICKUP_SCHEDULED,
+            cls.PICKED_UP,
+            cls.ON_THE_WAY,
+            cls.IN_TRANSIT,
+        ]
 
     @classmethod
     def actionable_for_recipient(cls):
@@ -280,6 +327,10 @@ class RequestStatus(models.TextChoices):
     def missed(cls):
         """Counted against a recipient's reliability: confirmed, then never collected."""
         return [cls.CANCELLED, cls.EXPIRED]
+
+    @classmethod
+    def completed(cls):
+        return [cls.COLLECTED, cls.DELIVERED]
 
 
 class PickupRequest(models.Model):
@@ -291,10 +342,12 @@ class PickupRequest(models.Model):
         "accounts.IndividualProfile", on_delete=models.CASCADE, related_name="requests", null=True, blank=True
     )
     amount = models.PositiveIntegerField("Servings requested", validators=[MinValueValidator(1)])
+    allocated_servings = models.PositiveIntegerField(default=0)
     status = models.CharField(max_length=20, choices=RequestStatus.choices, default=RequestStatus.REQUESTED, db_index=True)
 
     idempotency_key = models.CharField(max_length=64, blank=True, null=True, db_index=True)
     proposal_expires_at = models.DateTimeField(null=True, blank=True)
+    scheduled_pickup_at = models.DateTimeField(null=True, blank=True)
 
     reject_reason = models.CharField(max_length=300, blank=True)
     cancel_reason = models.CharField(max_length=300, blank=True)
@@ -315,18 +368,42 @@ class PickupRequest(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=["listing", "ngo"],
-                condition=models.Q(status__in=["requested", "revision_proposed", "partially_approved", "confirmed", "on_the_way"]),
+                condition=models.Q(
+                    status__in=[
+                        "requested",
+                        "revision_proposed",
+                        "partially_approved",
+                        "confirmed",
+                        "pickup_scheduled",
+                        "picked_up",
+                        "on_the_way",
+                        "in_transit",
+                    ]
+                ),
                 name="one_active_request_per_ngo_per_listing",
             ),
             models.UniqueConstraint(
                 fields=["listing", "individual"],
-                condition=models.Q(status__in=["requested", "revision_proposed", "partially_approved", "confirmed", "on_the_way"]),
+                condition=models.Q(
+                    status__in=[
+                        "requested",
+                        "revision_proposed",
+                        "partially_approved",
+                        "confirmed",
+                        "pickup_scheduled",
+                        "picked_up",
+                        "on_the_way",
+                        "in_transit",
+                    ]
+                ),
                 name="one_active_request_per_individual_per_listing",
             ),
             models.CheckConstraint(
                 condition=(models.Q(ngo__isnull=False, individual__isnull=True) | models.Q(ngo__isnull=True, individual__isnull=False)),
                 name="request_has_exactly_one_recipient",
             ),
+            models.CheckConstraint(condition=models.Q(amount__gte=1), name="request_amount_gte_1"),
+            models.CheckConstraint(condition=models.Q(allocated_servings__gte=0), name="request_allocated_gte_0"),
             models.UniqueConstraint(
                 fields=["idempotency_key"],
                 condition=models.Q(idempotency_key__isnull=False),
@@ -337,7 +414,7 @@ class PickupRequest(models.Model):
     def __str__(self):
         return f"Request #{self.pk}: {self.recipient_name} -> listing #{self.listing_id}"
 
-    STEP_ORDER = ["requested", "confirmed", "on_the_way", "collected"]
+    STEP_ORDER = ["requested", "confirmed", "pickup_scheduled", "picked_up", "in_transit", "delivered"]
 
     # --- the person or organisation collecting (an NGO or an individual) ----------
     @property
@@ -358,19 +435,45 @@ class PickupRequest(models.Model):
 
     @property
     def is_live(self):
-        """Confirmed, partially approved, or on the way: the states in which a handover code means something."""
-        return self.status in (RequestStatus.CONFIRMED, RequestStatus.PARTIALLY_APPROVED, RequestStatus.ON_THE_WAY)
+        """Confirmed, partially approved, scheduled, or on the way: the states in which a handover code means something."""
+        return self.status in (
+            RequestStatus.CONFIRMED,
+            RequestStatus.PARTIALLY_APPROVED,
+            RequestStatus.PICKUP_SCHEDULED,
+            RequestStatus.ON_THE_WAY,
+        )
 
     @property
     def step_index(self):
         try:
-            # Map partially_approved to confirmed step in visual stepper
             st = self.status
             if st == RequestStatus.PARTIALLY_APPROVED:
                 st = RequestStatus.CONFIRMED
+            elif st == RequestStatus.ON_THE_WAY:
+                st = RequestStatus.IN_TRANSIT
+            elif st == RequestStatus.COLLECTED:
+                st = RequestStatus.DELIVERED
             return self.STEP_ORDER.index(st)
         except ValueError:
             return -1  # rejected / cancelled / expired / revision_proposed
+
+    @property
+    def requested_servings(self):
+        return self.amount
+
+    @property
+    def actual_servings(self):
+        """Confirmed picked-up servings if picked up, else allocated servings, else requested."""
+        try:
+            pickup = self.pickup_record
+        except PickupRecord.DoesNotExist:
+            pickup = None
+        if pickup is not None:
+            return pickup.picked_up_servings
+        if self.allocated_servings:
+            return self.allocated_servings
+        alloc = self.total_allocated_servings
+        return int(alloc) if alloc else self.amount
 
     @property
     def is_proposal_expired(self):
@@ -427,6 +530,12 @@ class RequestStatusHistory(models.Model):
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
     )
     note = models.CharField(max_length=300, blank=True)
+    latitude = models.FloatField(
+        null=True, blank=True, validators=[MinValueValidator(-90), MaxValueValidator(90)]
+    )
+    longitude = models.FloatField(
+        null=True, blank=True, validators=[MinValueValidator(-180), MaxValueValidator(180)]
+    )
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
 
     class Meta:
@@ -434,6 +543,37 @@ class RequestStatusHistory(models.Model):
 
     def __str__(self):
         return f"Request #{self.pickup_request_id}: {self.old_status} -> {self.new_status} at {self.created_at}"
+
+
+class PickupRecord(models.Model):
+    """Immutable record of a confirmed physical pickup for a donation/request."""
+
+    donation = models.ForeignKey(FoodListing, on_delete=models.CASCADE, related_name="pickups")
+    pickup_request = models.OneToOneField(PickupRequest, on_delete=models.CASCADE, related_name="pickup_record")
+    ngo = models.ForeignKey(
+        "accounts.NGOProfile", on_delete=models.CASCADE, related_name="pickups", null=True, blank=True
+    )
+    individual = models.ForeignKey(
+        "accounts.IndividualProfile", on_delete=models.CASCADE, related_name="pickups", null=True, blank=True
+    )
+    picked_up_servings = models.PositiveIntegerField(validators=[MinValueValidator(1)])
+    confirmed_at = models.DateTimeField(default=timezone.now, db_index=True)
+    confirmed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="confirmed_pickups"
+    )
+
+    class Meta:
+        ordering = ["-confirmed_at"]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(picked_up_servings__gte=1), name="pickup_record_servings_gte_1"),
+            models.CheckConstraint(
+                condition=(models.Q(ngo__isnull=False, individual__isnull=True) | models.Q(ngo__isnull=True, individual__isnull=False)),
+                name="pickup_record_has_exactly_one_recipient",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Pickup #{self.pk}: {self.picked_up_servings} servings for Listing #{self.donation_id}"
 
 
 class AllocationOperation(models.TextChoices):
@@ -621,7 +761,10 @@ class NotificationType(models.TextChoices):
     PROPOSAL_DECLINED = "proposal_declined", "Proposal declined"
     REJECTED = "rejected", "Request rejected"
     ON_THE_WAY = "on_the_way", "NGO on the way"
+    PICKED_UP = "picked_up", "Picked up"
+    IN_TRANSIT = "in_transit", "In transit"
     COLLECTED = "collected", "Pickup collected"
+    DELIVERED = "delivered", "Delivered"
     EXPIRING = "expiring", "Listing expiring soon"
     VERIFICATION = "verification", "Verification result"
     LOCKOUT = "lockout", "Pickup code locked"

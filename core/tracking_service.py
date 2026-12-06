@@ -1,5 +1,6 @@
 """Service functions for live GPS pickup tracking."""
 import logging
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 from django.core.cache import cache
@@ -14,6 +15,7 @@ from core.models import (
     NotificationType,
 )
 from core.notify import notify
+from core.validators import parse_and_validate_coordinates
 
 logger = logging.getLogger("core.tracking")
 
@@ -38,7 +40,14 @@ def start_tracking_session(pickup_request_id, recipient_user):
             raise FoodBridgeError("You do not own this pickup request.")
 
         # Verify eligible status
-        if req.status not in (RequestStatus.CONFIRMED, RequestStatus.PARTIALLY_APPROVED, RequestStatus.ON_THE_WAY):
+        if req.status not in (
+            RequestStatus.CONFIRMED,
+            RequestStatus.PARTIALLY_APPROVED,
+            RequestStatus.PICKUP_SCHEDULED,
+            RequestStatus.PICKED_UP,
+            RequestStatus.ON_THE_WAY,
+            RequestStatus.IN_TRANSIT,
+        ):
             raise FoodBridgeError("Tracking is only available for confirmed or active pickup requests.")
 
         if req.listing.is_past_safe_until:
@@ -87,16 +96,11 @@ def update_tracking_location(pickup_request_id, recipient_user, latitude, longit
     """Updates recipient live GPS coordinates with rate limiting and arrival detection."""
     # Validate coordinate ranges
     try:
-        lat = float(latitude)
-        lng = float(longitude)
+        lat, lng = parse_and_validate_coordinates(latitude, longitude, required=True)
         acc = float(accuracy) if accuracy is not None else None
-    except (ValueError, TypeError):
-        raise FoodBridgeError("Invalid GPS coordinates format.")
-
-    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
-        raise FoodBridgeError("Coordinates out of valid range.")
-    if lat == 0 and lng == 0:
-        raise FoodBridgeError("Invalid coordinate values (0, 0).")
+    except (ValueError, TypeError, ValidationError) as exc:
+        msg = exc.message if isinstance(exc, ValidationError) else "Invalid GPS coordinates format."
+        raise FoodBridgeError(msg)
 
     # Rate limit check (reject updates faster than ~3s)
     cache_key = f"trk_rl_{pickup_request_id}_{recipient_user.id}"

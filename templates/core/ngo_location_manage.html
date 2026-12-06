@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% load fb_extras static %}
+{% block title %}Saved Destination Location: FoodBridge{% endblock %}
+{% block content %}
+<div class="fb-page__head">
+  <div>
+    <h1>Destination Location</h1>
+    <p class="fb-lede">Confirm your saved address and map pin so donors and route distances are accurate.</p>
+  </div>
+  <a href="{% url 'core:ngo_dashboard' %}" class="btn btn-fb-outline btn-sm">Back to Food Feed</a>
+</div>
+
+<div class="row">
+  <div class="col-lg-6 mb-4">
+    <div class="fb-panel">
+      <h2 class="h5 mb-3">Saved Address</h2>
+      <form method="post" action="{% url 'core:ngo_location_manage' %}">
+        {% csrf_token %}
+        <div class="mb-3">
+          <label class="form-label fw-bold" for="id_address">Destination Address <span class="text-danger">*</span></label>
+          <input type="text" id="id_address" name="address" value="{{ profile.address }}" required class="form-control" placeholder="Search with Google Places or type address...">
+        </div>
+
+        {% if user.is_ngo %}
+        <div class="mb-3">
+          <label class="form-label" for="id_service_area">Service area</label>
+          <input type="text" id="id_service_area" name="service_area" value="{{ profile.service_area }}" class="form-control">
+        </div>
+        {% endif %}
+
+        <input type="hidden" id="id_latitude" name="latitude" value="{{ profile.latitude|default_if_none:'' }}">
+        <input type="hidden" id="id_longitude" name="longitude" value="{{ profile.longitude|default_if_none:'' }}">
+
+        <div class="d-flex flex-wrap align-items-center gap-2 mt-4">
+          <button type="submit" class="btn btn-fb-primary">Confirm Destination Location</button>
+          <a href="{% url 'core:ngo_dashboard' %}" class="btn btn-fb-ghost">Cancel</a>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="col-lg-6 mb-4">
+    <div class="fb-panel">
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+        <h2 class="h5 mb-0">Saved Pin on Map</h2>
+        {% if MAPS_ENABLED %}
+          <button type="button" class="btn btn-fb-outline btn-sm" data-geolocate-pin>{% icon "pin" 16 %}Use my current location</button>
+        {% endif %}
+      </div>
+      <p class="small text-muted mb-2">Use GPS, search your address, or drag the marker to your delivery centre.</p>
+      <div id="fb-pin-map" class="fb-map d-flex align-items-center justify-content-center fb-muted">{% if MAPS_ENABLED %}Loading map...{% else %}Map unavailable (Google Maps API key not configured){% endif %}</div>
+      <div id="fb-geo-status" style="display:none"></div>
+      <div id="fb-pin-coords" class="mt-2 small text-muted">
+        {% if profile.has_pin %}
+          Confirmed coordinates: <b>{{ profile.latitude|floatformat:6 }}, {{ profile.longitude|floatformat:6 }}</b>
+        {% else %}
+          <i>No destination pin saved yet. Search or click the map to confirm your location.</i>
+        {% endif %}
+      </div>
+      {% if not MAPS_ENABLED %}
+        <p class="fb-map-note mt-2 mb-0">Google Maps is not configured (<code>GOOGLE_MAPS_API_KEY</code> missing). Enter your address manually and save.</p>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+{% if MAPS_ENABLED %}
+  <script src="{% static 'js/maps-pin.js' %}"></script>
+  <script src="https://maps.googleapis.com/maps/api/js?key={{ GOOGLE_MAPS_API_KEY }}&libraries=places&callback=fbInitPinMap" async defer onerror="window.fbShowMapsError && window.fbShowMapsError('Failed to load Google Maps script.')"></script>
+{% endif %}
+{% endblock %}

@@ -1,5 +1,8 @@
 from django import forms
 from django.contrib.auth.forms import AuthenticationForm, UserCreationForm
+from django.core.exceptions import ValidationError
+
+from core.validators import parse_and_validate_coordinates
 
 from .models import HotelProfile, IndividualProfile, NGOProfile, Role, User
 
@@ -40,7 +43,21 @@ class HotelRegisterForm(_BaseRegisterForm):
         pass
 
 
-class HotelProfileForm(forms.ModelForm):
+class _CoordinateValidationMixin:
+    def clean(self):
+        cleaned = super().clean()
+        lat = cleaned.get("latitude")
+        lng = cleaned.get("longitude")
+        try:
+            validated_lat, validated_lng = parse_and_validate_coordinates(lat, lng, required=False)
+            cleaned["latitude"] = validated_lat
+            cleaned["longitude"] = validated_lng
+        except ValidationError as exc:
+            self.add_error("address", exc.message)
+        return cleaned
+
+
+class HotelProfileForm(_CoordinateValidationMixin, forms.ModelForm):
     class Meta:
         model = HotelProfile
         fields = ["name", "contact_person", "phone", "address", "latitude", "longitude", "fssai_number", "photo"]
@@ -59,7 +76,7 @@ class NGORegisterForm(_BaseRegisterForm):
         pass
 
 
-class NGOProfileForm(forms.ModelForm):
+class NGOProfileForm(_CoordinateValidationMixin, forms.ModelForm):
     class Meta:
         model = NGOProfile
         fields = [
@@ -81,7 +98,7 @@ class IndividualRegisterForm(_BaseRegisterForm):
         pass
 
 
-class IndividualProfileForm(forms.ModelForm):
+class IndividualProfileForm(_CoordinateValidationMixin, forms.ModelForm):
     class Meta:
         model = IndividualProfile
         fields = ["name", "phone", "address", "latitude", "longitude", "household_size", "supporting_document"]

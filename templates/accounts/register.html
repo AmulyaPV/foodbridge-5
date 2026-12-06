@@ -46,9 +46,16 @@
   </div>
 
   <div class="fb-panel fb-form-section">
-    <h2>Map pin</h2>
-    <p>{% if MAPS_ENABLED %}Search or click the map to place your pin. It makes distances and travel times accurate.{% else %}Optional. Your typed address is enough to register, and an admin can add the pin later.{% endif %}</p>
-    <div id="fb-pin-map" class="fb-map d-flex align-items-center justify-content-center fb-muted">{% if MAPS_ENABLED %}Loading map{% else %}Map pin picker{% endif %}</div>
+    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+      <h2 class="mb-0">Map pin</h2>
+      {% if MAPS_ENABLED %}
+        <button type="button" class="btn btn-fb-outline btn-sm" data-geolocate-pin>{% icon "pin" 16 %}Use my current location</button>
+      {% endif %}
+    </div>
+    <p>{% if MAPS_ENABLED %}Search your address, detect your GPS location, or click/drag the pin on the map so distances and travel times are accurate.{% else %}Optional. Your typed address is enough to register, and an admin can add the pin later.{% endif %}</p>
+    <div id="fb-pin-map" class="fb-map d-flex align-items-center justify-content-center fb-muted">{% if MAPS_ENABLED %}Loading map...{% else %}Map pin picker unavailable (Google Maps API key not set){% endif %}</div>
+    <div id="fb-pin-coords" class="form-text mt-2"></div>
+    <div id="fb-geo-status" style="display:none"></div>
     {% if not MAPS_ENABLED %}<p class="fb-map-note mt-2 mb-0">No Google Maps key is configured, so dropping a pin isn't available yet.</p>{% endif %}
   </div>
 
@@ -58,6 +65,6 @@
 {% block extra_js %}
 {% if MAPS_ENABLED %}
   <script src="{% static 'js/maps-pin.js' %}"></script>
-  <script src="https://maps.googleapis.com/maps/api/js?key={{ GOOGLE_MAPS_API_KEY }}&libraries=places&callback=fbInitPinMap" async defer></script>
+  <script src="https://maps.googleapis.com/maps/api/js?key={{ GOOGLE_MAPS_API_KEY }}&libraries=places&callback=fbInitPinMap" async defer onerror="window.fbShowMapsError && window.fbShowMapsError('Failed to load Google Maps script.')"></script>
 {% endif %}
 {% endblock %}

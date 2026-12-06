@@ -2,6 +2,35 @@
 (function () {
   "use strict";
 
+  // ---- Google Maps auth / script load error handler ------------------------------------------
+  window.fbShowMapsError = function (reason) {
+    var msg = reason || "Google Maps could not be loaded (check API key, billing, or network). You can still enter addresses manually.";
+    document.querySelectorAll(".fb-map").forEach(function (el) {
+      el.classList.add("fb-map--error");
+      el.innerHTML = "";
+      var box = document.createElement("div");
+      box.className = "p-3 text-center small";
+      var strong = document.createElement("strong");
+      strong.className = "d-block mb-1";
+      strong.textContent = "Map unavailable";
+      var p = document.createElement("span");
+      p.textContent = msg;
+      box.appendChild(strong);
+      box.appendChild(p);
+      el.appendChild(box);
+    });
+    var geoStatus = document.getElementById("fb-geo-status");
+    if (geoStatus) {
+      geoStatus.className = "alert alert-warning py-2 px-3 small mt-2 mb-0";
+      geoStatus.textContent = msg;
+      geoStatus.style.display = "block";
+    }
+  };
+
+  window.gm_authFailure = function () {
+    window.fbShowMapsError("Google Maps authentication failed. Verify GOOGLE_MAPS_API_KEY and allowed HTTP referrers.");
+  };
+
   // ---- CSRF helper for AJAX/fetch calls ---------------------------------------
   function getCookie(name) {
     var cookieValue = null;

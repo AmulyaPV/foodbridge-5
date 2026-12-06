@@ -48,7 +48,10 @@ urlpatterns = [
 
     # Directions, Location Management & Live GPS Tracking
     path("hotel/location/", tracking_views.hotel_location_manage, name="hotel_location_manage"),
+    path("ngo/location/", tracking_views.ngo_location_manage, name="ngo_location_manage"),
     path("requests/<int:pk>/directions/", tracking_views.request_directions, name="request_directions"),
+    path("requests/<int:pk>/status/", tracking_views.request_status_update, name="request_status_update"),
+    path("api/requests/<int:pk>/status/", tracking_views.api_update_request_status, name="api_update_request_status"),
     path("api/requests/<int:pk>/tracking/start/", tracking_views.api_start_tracking, name="api_start_tracking"),
     path("api/requests/<int:pk>/tracking/location/", tracking_views.api_update_location, name="api_update_location"),
     path("api/requests/<int:pk>/tracking/stop/", tracking_views.api_stop_tracking, name="api_stop_tracking"),

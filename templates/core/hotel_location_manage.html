@@ -40,7 +40,7 @@
         <input type="hidden" id="id_longitude" name="longitude" value="{{ profile.longitude|default_if_none:'' }}">
         <input type="hidden" id="id_google_place_id" name="google_place_id" value="{{ profile.google_place_id }}">
 
-        <div class="d-flex align-items-center gap-2 mt-4">
+        <div class="d-flex flex-wrap align-items-center gap-2 mt-4">
           <button type="submit" class="btn btn-fb-primary">Confirm Pickup Location</button>
           <a href="{% url 'core:hotel_dashboard' %}" class="btn btn-fb-ghost">Cancel</a>
         </div>
@@ -50,24 +50,33 @@
 
   <div class="col-lg-6 mb-4">
     <div class="fb-panel">
-      <h2 class="h5 mb-2">Pin on Map</h2>
-      <p class="small text-muted mb-2">Drag the pin to adjust your precise pickup gate or entrance.</p>
-      <div id="fb-pin-map" class="fb-map" style="height: 350px;"></div>
-      <div class="mt-2 small text-muted">
-        {% if profile.has_pin %}
-          Current coordinates: <b>{{ profile.latitude|floatformat:4 }}, {{ profile.longitude|floatformat:4 }}</b>
-        {% else %}
-          <i>No pin set yet. Search an address or click the map to place a pin.</i>
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+        <h2 class="h5 mb-0">Pin on Map</h2>
+        {% if MAPS_ENABLED %}
+          <button type="button" class="btn btn-fb-outline btn-sm" data-geolocate-pin>{% icon "pin" 16 %}Use my current location</button>
         {% endif %}
       </div>
+      <p class="small text-muted mb-2">Use GPS, search with Places, or click/drag the pin to your exact pickup entrance.</p>
+      <div id="fb-pin-map" class="fb-map d-flex align-items-center justify-content-center fb-muted">{% if MAPS_ENABLED %}Loading map...{% else %}Map unavailable (Google Maps API key not configured){% endif %}</div>
+      <div id="fb-geo-status" style="display:none"></div>
+      <div id="fb-pin-coords" class="mt-2 small text-muted">
+        {% if profile.has_pin %}
+          Confirmed coordinates: <b>{{ profile.latitude|floatformat:6 }}, {{ profile.longitude|floatformat:6 }}</b>
+        {% else %}
+          <i>No pin set yet. Use GPS, search an address, or click the map to place a pin.</i>
+        {% endif %}
+      </div>
+      {% if not MAPS_ENABLED %}
+        <p class="fb-map-note mt-2 mb-0">Google Maps is not configured (<code>GOOGLE_MAPS_API_KEY</code> missing). Enter your full address manually and click Confirm Pickup Location.</p>
+      {% endif %}
     </div>
   </div>
 </div>
 {% endblock %}
 
 {% block extra_js %}
-<script src="{% static 'js/maps-pin.js' %}"></script>
-{% if GOOGLE_MAPS_BROWSER_API_KEY %}
-  <script src="https://maps.googleapis.com/maps/api/js?key={{ GOOGLE_MAPS_BROWSER_API_KEY }}&libraries=places&callback=fbInitPinMap" async defer></script>
+{% if MAPS_ENABLED %}
+  <script src="{% static 'js/maps-pin.js' %}"></script>
+  <script src="https://maps.googleapis.com/maps/api/js?key={{ GOOGLE_MAPS_API_KEY }}&libraries=places&callback=fbInitPinMap" async defer onerror="window.fbShowMapsError && window.fbShowMapsError('Failed to load Google Maps script.')"></script>
 {% endif %}
 {% endblock %}

@@ -462,8 +462,18 @@ textarea.form-control { min-height: 0; }
 }
 
 /* ---------- map ------------------------------------------------------------------ */
-.fb-map { width: 100%; height: 320px; border-radius: var(--r-panel); border: 1px solid var(--line); background: var(--paper-2); }
+.fb-map { width: 100%; height: clamp(240px, 42vh, 380px); border-radius: var(--r-panel); border: 1px solid var(--line); background: var(--paper-2); touch-action: pan-x pan-y; }
+.fb-map--error { display: flex; align-items: center; justify-content: center; background: var(--turmeric-wash); color: var(--ink); border-color: var(--turmeric); }
 .fb-map-note { font-size: 0.88rem; color: var(--ink-2); background: var(--turmeric-wash); border-radius: var(--r-control); padding: 0.65rem 0.85rem; }
+
+/* ---------- status timeline ------------------------------------------------------- */
+.fb-timeline-list { list-style: none; margin: 0; padding: 0 0 0 1rem; border-left: 2px solid var(--line); display: grid; gap: 0.45rem; }
+.fb-timeline-list li { position: relative; padding-left: 0.5rem; font-size: 0.88rem; }
+.fb-timeline-list li::before { content: ""; position: absolute; left: -1.35rem; top: 0.42rem; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--leaf); border: 2px solid #fff; }
+@media (max-width: 575.98px) {
+  .fb-track { overflow-x: auto; padding-bottom: 0.25rem; }
+  .fb-track li { min-width: 74px; font-size: 0.72rem; }
+}
 
 /* ---------- footer ------------------------------------------------------------------ */
 .fb-footer { color: var(--ink-soft); font-size: 0.85rem; padding: 1.5rem 1rem 2rem; text-align: center; flex-shrink: 0; }

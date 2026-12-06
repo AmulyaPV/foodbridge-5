@@ -15,7 +15,9 @@ import hmac
 import secrets
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 
 from accounts.models import Role, User
@@ -27,14 +29,24 @@ from .models import (
     PICKUP_CODE_LENGTH,
     AttemptOutcome,
     CodeStatus,
+    FoodListing,
     HandoverAttempt,
     HandoverCode,
+    ListingStatus,
+    PickupRecord,
     PickupRequest,
     RequestStatus,
+    RequestStatusHistory,
 )
 from .notify import notify
+from .validators import parse_and_validate_coordinates
 
-LIVE_STATUSES = (RequestStatus.CONFIRMED, RequestStatus.ON_THE_WAY)
+LIVE_STATUSES = (
+    RequestStatus.CONFIRMED,
+    RequestStatus.PARTIALLY_APPROVED,
+    RequestStatus.PICKUP_SCHEDULED,
+    RequestStatus.ON_THE_WAY,
+)
 
 
 # ----------------------------------------------------------------------------- the code itself
@@ -104,13 +116,18 @@ def _record(handover, actor, outcome, ip):
     HandoverAttempt.objects.create(handover=handover, actor=actor, outcome=outcome, ip_address=ip or None)
 
 
-def confirm_handover(pickup_request_id, entered_code, actor, ip=None):
+def confirm_handover(pickup_request_id, entered_code, actor, ip=None, latitude=None, longitude=None):
     """The hotel types the code the NGO shows. Correct -> collected. Wrong x5 -> locked.
 
     Wrong-code bookkeeping (counter, lock, admin alert, attempt log) must be COMMITTED, so the error
     is raised only AFTER the transaction block has finished; raising inside transaction.atomic()
     would roll everything back and the lockout would never trigger.
     """
+    try:
+        lat, lng = parse_and_validate_coordinates(latitude, longitude, required=False)
+    except ValidationError as exc:
+        raise FoodBridgeError(exc.message)
+
     failure = None
     with transaction.atomic():
         request = (
@@ -118,6 +135,9 @@ def confirm_handover(pickup_request_id, entered_code, actor, ip=None):
             .select_related("listing", "listing__hotel", "ngo__user", "individual__user")
             .get(pk=pickup_request_id)
         )
+        listing = FoodListing.objects.select_for_update().get(pk=request.listing_id)
+        if actor and actor.pk != listing.hotel.user_id and not getattr(actor, "is_admin_role", False):
+            raise FoodBridgeError("Only the donating hotel can confirm this handover.")
         if request.status not in LIVE_STATUSES:
             raise FoodBridgeError("This pickup isn't awaiting handover.")
         try:
@@ -125,7 +145,7 @@ def confirm_handover(pickup_request_id, entered_code, actor, ip=None):
         except HandoverCode.DoesNotExist:
             raise FoodBridgeError("This pickup has no handover code.")
 
-        if handover.status == CodeStatus.USED:
+        if handover.status == CodeStatus.USED or PickupRecord.objects.filter(pickup_request=request).exists():
             raise FoodBridgeError("This pickup code has already been used.")
         if handover.status == CodeStatus.LOCKED:
             _record(handover, actor, AttemptOutcome.BLOCKED, ip)
@@ -135,13 +155,51 @@ def confirm_handover(pickup_request_id, entered_code, actor, ip=None):
             failure = "The safe-until time has passed, so this food can no longer be handed over."
         elif code_matches(handover, entered_code):
             now = timezone.now()
+            picked_up_qty = request.allocated_servings or int(request.total_allocated_servings) or request.amount
+            if listing.picked_up_servings + picked_up_qty > listing.total_servings:
+                raise FoodBridgeError(
+                    f"Cannot confirm {picked_up_qty} servings: only {listing.uncollected_servings} uncollected servings remain."
+                )
+
+            old_status = request.status
             handover.status = CodeStatus.USED
             handover.used_at = now
             handover.used_by = actor
             handover.save(update_fields=["status", "used_at", "used_by"])
+
+            PickupRecord.objects.create(
+                donation=listing,
+                pickup_request=request,
+                ngo=request.ngo,
+                individual=request.individual,
+                picked_up_servings=picked_up_qty,
+                confirmed_at=now,
+                confirmed_by=actor,
+            )
+
+            total_picked = (
+                PickupRecord.objects.filter(donation=listing).aggregate(total=Sum("picked_up_servings"))["total"] or 0
+            )
+            listing.picked_up_servings = min(total_picked, listing.total_servings)
+            if listing.servings_available == 0 and listing.status == ListingStatus.POSTED:
+                listing.status = ListingStatus.FULFILLED
+            listing.save(update_fields=["picked_up_servings", "status"])
+
             request.status = RequestStatus.COLLECTED
             request.collected_at = now
-            request.save(update_fields=["status", "collected_at"])
+            if not request.allocated_servings:
+                request.allocated_servings = picked_up_qty
+            request.save(update_fields=["status", "collected_at", "allocated_servings"])
+
+            RequestStatusHistory.objects.create(
+                pickup_request=request,
+                old_status=old_status,
+                new_status=RequestStatus.COLLECTED,
+                actor=actor,
+                note=f"Handover code verified; {picked_up_qty} servings picked up",
+                latitude=lat,
+                longitude=lng,
+            )
             _record(handover, actor, AttemptOutcome.SUCCESS, ip)
 
             # Stop live tracking session on completed handover

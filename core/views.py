@@ -1,5 +1,5 @@
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -39,6 +39,7 @@ from .models import (
     NeedStatus,
     NGONeed,
     Notification,
+    PickupRecord,
     PickupRequest,
     ReportStatus,
     RequestStatus,
@@ -70,7 +71,7 @@ def _local_input(dt):
 
 def landing(request):
     verified = User.objects.filter(verification_status=Verification.APPROVED)
-    collected = PickupRequest.objects.filter(status=RequestStatus.COLLECTED)
+    pickups = PickupRecord.objects.all()
     live_listings = list(
         FoodListing.objects.filter(status__in=[ListingStatus.POSTED, ListingStatus.FULFILLED])
         .filter(servings_available__gt=0)
@@ -91,8 +92,8 @@ def landing(request):
         "hotel_count": verified.filter(role=Role.HOTEL).count(),
         "ngo_count": verified.filter(role=Role.NGO).count(),
         "individual_count": verified.filter(role=Role.INDIVIDUAL).count(),
-        "servings_collected": collected.aggregate(total=Sum("amount"))["total"] or 0,
-        "pickups_collected": collected.count(),
+        "servings_collected": pickups.aggregate(total=Sum("picked_up_servings"))["total"] or 0,
+        "pickups_collected": pickups.count(),
         "live_listings": live_listings,
         "recent_requests": recent_requests,
     }
@@ -103,19 +104,33 @@ def landing(request):
 @hotel_required
 def hotel_dashboard(request):
     profile = request.user.profile
-    listings = list(profile.listings.prefetch_related("items", "requests", "photos"))
+    listings = list(
+        profile.listings.prefetch_related(
+            "items",
+            "requests__ngo",
+            "requests__individual",
+            "requests__pickup_record",
+            "requests__status_history",
+            "photos",
+            "pickups",
+        )
+    )
     for listing in listings:
         listing.mark_expired_if_needed()
     live = [l for l in listings if l.is_live]
+    picked_up_total = (
+        PickupRecord.objects.filter(donation__hotel=profile).aggregate(total=Sum("picked_up_servings"))["total"] or 0
+    )
     context = {
+        "profile": profile,
         "listings": listings,
         "live_count": len(live),
+        "total_donated_servings": sum(l.total_servings for l in listings),
         "servings_on_offer": sum(l.servings_available for l in live),
-        "pending_count": PickupRequest.objects.filter(listing__hotel=profile, status=RequestStatus.REQUESTED).count(),
-        "collected_servings": PickupRequest.objects.filter(listing__hotel=profile, status=RequestStatus.COLLECTED).aggregate(
-            total=Sum("amount")
-        )["total"]
-        or 0,
+        "pending_count": PickupRequest.objects.filter(
+            listing__hotel=profile, status__in=[RequestStatus.REQUESTED, RequestStatus.REVISION_PROPOSED]
+        ).count(),
+        "collected_servings": picked_up_total,
     }
     return render(request, "core/hotel_dashboard.html", context)
 
@@ -251,12 +266,25 @@ def hotel_requests(request):
     profile = request.user.profile
     base = (
         PickupRequest.objects.filter(listing__hotel=profile)
-        .select_related("listing", "ngo", "individual", "handover")
-        .prefetch_related("items__food_item")
+        .select_related("listing", "ngo", "individual", "handover", "pickup_record")
+        .prefetch_related("items__food_item", "status_history__actor", "conversations")
     )
     incoming = base.filter(status__in=[RequestStatus.REQUESTED, RequestStatus.REVISION_PROPOSED])
-    in_progress = base.filter(status__in=[RequestStatus.CONFIRMED, RequestStatus.PARTIALLY_APPROVED, RequestStatus.ON_THE_WAY])
-    return render(request, "core/hotel_requests.html", {"incoming": incoming, "in_progress": in_progress})
+    in_progress = base.filter(
+        status__in=[
+            RequestStatus.CONFIRMED,
+            RequestStatus.PARTIALLY_APPROVED,
+            RequestStatus.PICKUP_SCHEDULED,
+            RequestStatus.PICKED_UP,
+            RequestStatus.ON_THE_WAY,
+            RequestStatus.IN_TRANSIT,
+        ]
+    )
+    return render(
+        request,
+        "core/hotel_requests.html",
+        {"incoming": incoming, "in_progress": in_progress, "profile": profile},
+    )
 
 
 @hotel_required
@@ -337,20 +365,30 @@ def hotel_history(request):
     rows = []
     closed_requests = PickupRequest.objects.filter(
         listing__hotel=profile,
-        status__in=[RequestStatus.COLLECTED, RequestStatus.REJECTED, RequestStatus.CANCELLED, RequestStatus.EXPIRED],
-    ).select_related("listing", "ngo", "individual")
+        status__in=[
+            RequestStatus.COLLECTED,
+            RequestStatus.DELIVERED,
+            RequestStatus.REJECTED,
+            RequestStatus.CANCELLED,
+            RequestStatus.EXPIRED,
+        ],
+    ).select_related("listing", "ngo", "individual", "pickup_record").prefetch_related("items")
     for r in closed_requests:
-        bucket = {"collected": "completed", "expired": "expired"}.get(r.status, "cancelled")
+        bucket = {
+            RequestStatus.COLLECTED: "completed",
+            RequestStatus.DELIVERED: "completed",
+            RequestStatus.EXPIRED: "expired",
+        }.get(r.status, "cancelled")
         rows.append(
             {
                 "when": r.collected_at or r.requested_at, "title": r.listing.display_title, "listing_id": r.listing_id,
-                "who": r.recipient_name, "servings": r.amount, "bucket": bucket, "status": r.status,
+                "who": r.recipient_name, "servings": r.actual_servings, "bucket": bucket, "status": r.status,
                 "note": r.reject_reason or r.cancel_reason,
             }
         )
     closed_listings = (
         profile.listings.filter(status__in=[ListingStatus.EXPIRED, ListingStatus.CANCELLED, ListingStatus.REMOVED])
-        .exclude(requests__status=RequestStatus.COLLECTED)
+        .exclude(requests__status__in=RequestStatus.completed())
         .prefetch_related("items")
         .distinct()
     )
@@ -376,10 +414,10 @@ def hotel_history(request):
 @hotel_required
 def impact_certificate(request):
     profile = request.user.profile
-    collected = PickupRequest.objects.filter(listing__hotel=profile, status=RequestStatus.COLLECTED)
-    total_servings = sum(r.amount for r in collected)
-    recipients_served = len({r.ngo_id or f"i{r.individual_id}" for r in collected})
-    pickups = collected.count()
+    pickups_qs = PickupRecord.objects.filter(donation__hotel=profile)
+    total_servings = pickups_qs.aggregate(total=Sum("picked_up_servings"))["total"] or 0
+    recipients_served = len({p.ngo_id or f"i{p.individual_id}" for p in pickups_qs})
+    pickups = pickups_qs.count()
     co2_kg_per_serving = 2.5  # estimate: average surplus-meal footprint avoided, for illustration only
     co2_estimate_kg = round(total_servings * co2_kg_per_serving, 1)
     context = {
@@ -468,6 +506,7 @@ def ngo_dashboard(request):
 
     filter_count = sum(1 for v in (q, category, max_distance, min_safe_minutes, min_servings, pickup_within) if v not in ("", None))
     context = {
+        "profile": profile,
         "listings": listings,
         "q": q,
         "category": category,
@@ -498,9 +537,14 @@ def listing_detail(request, pk):
     request_form = None
     can_report = False
     my_open_report = False
+    recipient_profile = None
+    distance_km = None
 
     if user.is_authenticated and user.is_recipient and user.is_verified:
         profile = user.profile
+        recipient_profile = profile
+        if profile and profile.has_pin and listing.hotel.has_pin:
+            distance_km = haversine_km(profile.latitude, profile.longitude, listing.hotel.latitude, listing.hotel.longitude)
         if not listing.visible_to(profile) and not is_owner:
             own = PickupRequest.objects.filter(listing=listing, status__in=RequestStatus.active()).filter(
                 Q(ngo=profile) if user.is_ngo else Q(individual=profile)
@@ -523,7 +567,7 @@ def listing_detail(request, pk):
     if can_report:
         my_open_report = ListingReport.objects.filter(listing=listing, reporter=user, status=ReportStatus.OPEN).exists()
 
-    hotel_requests_qs = listing.requests.select_related("ngo", "individual") if is_owner else None
+    hotel_requests_qs = listing.requests.select_related("ngo", "individual", "pickup_record") if is_owner else None
     return render(
         request,
         "core/listing_detail.html",
@@ -533,6 +577,8 @@ def listing_detail(request, pk):
             "my_request": my_request,
             "request_form": request_form,
             "travel_note": travel_note,
+            "recipient_profile": recipient_profile,
+            "distance_km": distance_km,
             "hotel_requests_qs": hotel_requests_qs,
             "can_report": can_report and listing.status in (ListingStatus.POSTED, ListingStatus.FULFILLED),
             "my_open_report": my_open_report,
@@ -571,32 +617,46 @@ def request_create(request, pk):
     listing = get_object_or_404(FoodListing, pk=pk)
     if request.method == "POST":
         idempotency_key = request.POST.get("idempotency_key", "").strip() or None
-        # Check if item-wise quantities were submitted
+        has_item_fields = any(key.startswith("item_qty_") for key in request.POST.keys())
         item_quantities = {}
-        for key, val in request.POST.items():
-            if key.startswith("item_qty_"):
-                try:
-                    item_id = int(key.replace("item_qty_", ""))
-                    qty = Decimal(val or "0")
+        invalid_qty_error = None
+        if has_item_fields:
+            for key, val in request.POST.items():
+                if key.startswith("item_qty_"):
+                    try:
+                        item_id = int(key.replace("item_qty_", ""))
+                        qty = Decimal(val.strip() if val and val.strip() else "0")
+                    except (ValueError, TypeError, InvalidOperation):
+                        invalid_qty_error = "Please enter a valid whole number for each item quantity."
+                        break
+                    if qty < 0:
+                        invalid_qty_error = "Requested quantity cannot be negative."
+                        break
                     if qty > 0:
                         item_quantities[item_id] = qty
-                except (ValueError, TypeError):
-                    continue
+
+        if invalid_qty_error:
+            messages.error(request, invalid_qty_error)
+            return redirect("core:listing_detail", pk=pk)
 
         amount = None
-        if not item_quantities:
-            # Fallback to single amount
+        if not has_item_fields:
+            raw_amount = request.POST.get("amount", "").strip()
             try:
-                amount = int(request.POST.get("amount", "0"))
-            except ValueError:
-                amount = 0
+                amount_dec = Decimal(raw_amount)
+                if amount_dec != amount_dec.to_integral_value():
+                    raise ValueError("fractional")
+                amount = int(amount_dec)
+            except (ValueError, InvalidOperation):
+                messages.error(request, "Please enter a valid whole number of servings (at least 1).")
+                return redirect("core:listing_detail", pk=pk)
 
         try:
             create_request(
                 listing,
                 profile,
                 amount=amount,
-                item_quantities=item_quantities if item_quantities else None,
+                item_quantities=item_quantities if has_item_fields else None,
                 idempotency_key=idempotency_key,
             )
             messages.success(request, "Request sent. You'll be notified when the hotel responds.")
@@ -614,8 +674,8 @@ def my_requests(request):
     owner = {"ngo": profile} if request.user.is_ngo else {"individual": profile}
     everything = list(
         PickupRequest.objects.filter(**owner)
-        .select_related("listing", "listing__hotel", "handover")
-        .prefetch_related("items__food_item")
+        .select_related("listing", "listing__hotel", "handover", "pickup_record")
+        .prefetch_related("items__food_item", "status_history__actor", "conversations")
     )
     view = request.GET.get("view", "active")
     if view not in ("active", "history"):
@@ -630,7 +690,7 @@ def my_requests(request):
         "view": view,
         "active_count": len(active),
         "history_count": len(history),
-        "collected_servings": sum(r.amount for r in everything if r.status == RequestStatus.COLLECTED),
+        "collected_servings": sum(r.actual_servings for r in everything if r.status in RequestStatus.completed()),
         "on_the_way_form": OnTheWayForm(),
     }
     return render(request, "core/my_requests.html", context)
@@ -656,8 +716,16 @@ def mark_on_the_way(request, pk):
     if request.method == "POST":
         form = OnTheWayForm(request.POST)
         if form.is_valid():
+            lat = request.POST.get("latitude", "").strip() or None
+            lng = request.POST.get("longitude", "").strip() or None
             try:
-                mark_on_the_way_service(pickup_request.pk, form.cleaned_data["eta_minutes"])
+                mark_on_the_way_service(
+                    pickup_request.pk,
+                    request.user,
+                    form.cleaned_data["eta_minutes"],
+                    latitude=lat,
+                    longitude=lng,
+                )
                 messages.success(request, "The hotel knows you're on your way.")
             except FoodBridgeError as error:
                 messages.error(request, str(error))

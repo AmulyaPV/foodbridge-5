@@ -1,4 +1,5 @@
-"""Small reusable checks for phone numbers, ids and uploaded files."""
+"""Small reusable checks for phone numbers, ids, coordinates and uploaded files."""
+import math
 import os
 import re
 
@@ -71,3 +72,27 @@ def validate_certificate_file(file):
         file.seek(0)
         if head != b"%PDF-":
             raise ValidationError("This file does not look like a real PDF.")
+
+
+def parse_and_validate_coordinates(lat_raw, lng_raw, required=False):
+    """Validate optional or required (lat, lng) coordinate pair."""
+    has_lat = lat_raw not in (None, "")
+    has_lng = lng_raw not in (None, "")
+    if not has_lat and not has_lng:
+        if required:
+            raise ValidationError("Both latitude and longitude are required.")
+        return None, None
+    if has_lat != has_lng:
+        raise ValidationError("Both latitude and longitude must be provided together.")
+    try:
+        lat = float(lat_raw)
+        lng = float(lng_raw)
+    except (ValueError, TypeError):
+        raise ValidationError("Latitude and longitude must be valid numbers.")
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        raise ValidationError("Latitude and longitude must be finite numbers.")
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        raise ValidationError("Coordinates are out of valid range (-90..90, -180..180).")
+    if lat == 0.0 and lng == 0.0:
+        raise ValidationError("Coordinates cannot be (0, 0).")
+    return lat, lng

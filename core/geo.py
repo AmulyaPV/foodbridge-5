@@ -23,8 +23,9 @@ def estimate_travel_minutes(origin_lat, origin_lng, dest_lat, dest_lng):
     if None in (origin_lat, origin_lng, dest_lat, dest_lng):
         return None, "unavailable"
 
-    if settings.GOOGLE_MAPS_API_KEY:
-        minutes = _google_distance_matrix_minutes(origin_lat, origin_lng, dest_lat, dest_lng)
+    api_key = getattr(settings, "GOOGLE_MAPS_SERVER_API_KEY", "") or settings.GOOGLE_MAPS_API_KEY
+    if api_key:
+        minutes = _google_distance_matrix_minutes(origin_lat, origin_lng, dest_lat, dest_lng, api_key)
         if minutes is not None:
             return minutes, "google"
 
@@ -33,7 +34,7 @@ def estimate_travel_minutes(origin_lat, origin_lng, dest_lat, dest_lng):
     return round(minutes), "estimate"
 
 
-def _google_distance_matrix_minutes(origin_lat, origin_lng, dest_lat, dest_lng):
+def _google_distance_matrix_minutes(origin_lat, origin_lng, dest_lat, dest_lng, api_key):
     try:
         import requests
 
@@ -42,7 +43,7 @@ def _google_distance_matrix_minutes(origin_lat, origin_lng, dest_lat, dest_lng):
             params={
                 "origins": f"{origin_lat},{origin_lng}",
                 "destinations": f"{dest_lat},{dest_lng}",
-                "key": settings.GOOGLE_MAPS_API_KEY,
+                "key": api_key,
             },
             timeout=5,
         )

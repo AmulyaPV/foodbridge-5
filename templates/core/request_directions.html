@@ -61,17 +61,32 @@
   <div class="col-lg-7 mb-4">
     <div class="fb-panel">
       <div class="d-flex justify-content-between align-items-center mb-2">
-        <h2 class="h5 mb-0">Route & Live Map</h2>
-        <div id="route-stats" class="badge bg-light text-dark border">Calculating...</div>
+        <h2 class="h5 mb-0">Route &amp; Live Map</h2>
+        <div id="route-stats" class="badge bg-light text-dark border">Checking route...</div>
       </div>
-      <div id="directions-map" class="fb-map" style="height: 440px;"></div>
+      <div id="directions-map" class="fb-map" style="height: clamp(280px, 48vh, 440px);"></div>
       <div id="directions-fallback-note" class="mt-2 small text-muted">
-        {% if not GOOGLE_MAPS_BROWSER_API_KEY %}
+        {% if not MAPS_ENABLED %}
           <div class="alert alert-secondary mt-2 mb-0">
-            Offline fallback active. Use the <strong>Open in Google Maps</strong> button above for turn-by-turn navigation on your device.
+            Map preview unavailable (<code>GOOGLE_MAPS_API_KEY</code> not set). Use the <strong>Open in Google Maps</strong> button for turn-by-turn navigation on your device.
           </div>
         {% endif %}
       </div>
+
+      <hr>
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <h3 class="h6 mb-0">Status Timeline</h3>
+        <span id="req-current-status" class="fb-badge fb-badge--blue">{{ pickup_request.get_status_display }}</span>
+      </div>
+      <ul id="ngo-status-timeline" class="fb-timeline-list">
+        {% for h in timeline %}
+          <li>
+            <strong>{{ h.new_status|title }}</strong>
+            <span class="text-muted small ms-2">{{ h.created_at|date:"d M, H:i" }}{% if h.actor %} · {{ h.actor.display_name }}{% endif %}{% if h.latitude and h.longitude %} · GPS ({{ h.latitude|floatformat:4 }}, {{ h.longitude|floatformat:4 }}){% endif %}</span>
+            {% if h.note %}<div class="small text-muted">{{ h.note }}</div>{% endif %}
+          </li>
+        {% endfor %}
+      </ul>
     </div>
   </div>
 </div>
@@ -85,15 +100,18 @@ window.FB_PICKUP_DATA = {
   hotelLng: {{ hotel.longitude|default:"null" }},
   hotelName: "{{ hotel.name|escapejs }}",
   hotelAddress: "{{ hotel.address|escapejs }}",
+  recipientLat: {% if recipient and recipient.has_pin %}{{ recipient.latitude }}{% else %}null{% endif %},
+  recipientLng: {% if recipient and recipient.has_pin %}{{ recipient.longitude }}{% else %}null{% endif %},
+  recipientName: "{% if recipient %}{{ recipient.name|escapejs }}{% endif %}",
   hasActiveSession: {% if active_session %}true{% else %}false{% endif %},
-  apiKey: "{{ GOOGLE_MAPS_BROWSER_API_KEY }}",
   startTrackingUrl: "{% url 'core:api_start_tracking' pickup_request.pk %}",
   updateLocationUrl: "{% url 'core:api_update_location' pickup_request.pk %}",
-  stopTrackingUrl: "{% url 'core:api_stop_tracking' pickup_request.pk %}"
+  stopTrackingUrl: "{% url 'core:api_stop_tracking' pickup_request.pk %}",
+  trackingStatusUrl: "{% url 'core:api_tracking_status' pickup_request.pk %}"
 };
 </script>
 <script src="{% static 'js/directions-tracking.js' %}"></script>
-{% if GOOGLE_MAPS_BROWSER_API_KEY %}
-  <script src="https://maps.googleapis.com/maps/api/js?key={{ GOOGLE_MAPS_BROWSER_API_KEY }}&libraries=places,geometry&callback=fbInitDirectionsMap" async defer></script>
+{% if MAPS_ENABLED %}
+  <script src="https://maps.googleapis.com/maps/api/js?key={{ GOOGLE_MAPS_API_KEY }}&libraries=places,geometry&callback=fbInitDirectionsMap" async defer onerror="window.fbShowMapsError && window.fbShowMapsError('Failed to load Google Maps script.')"></script>
 {% endif %}
 {% endblock %}

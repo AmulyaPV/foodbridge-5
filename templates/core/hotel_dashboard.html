@@ -4,14 +4,26 @@
 {% block content %}
 <div class="fb-page__head">
   <div><h1>My listings</h1><p class="fb-lede">{{ request.user.display_name }}</p></div>
-  <a href="{% url 'core:listing_create' %}" class="btn btn-fb-amber btn-lg-tap">{% icon "plus" 18 %}Post surplus food</a>
+  <div class="fb-row">
+    <a href="{% url 'core:hotel_location_manage' %}" class="btn btn-fb-outline btn-sm">{% icon "pin" 16 %}{% if profile.has_pin %}Pickup pin set{% else %}Set pickup pin{% endif %}</a>
+    <a href="{% url 'core:listing_create' %}" class="btn btn-fb-amber btn-lg-tap">{% icon "plus" 18 %}Post surplus food</a>
+  </div>
 </div>
+
+{% if not profile.has_pin %}
+  <div class="fb-callout mb-3">
+    <b>Confirm your pickup location</b>
+    Add your kitchen's map pin so nearby NGOs get accurate distances and directions.
+    <a href="{% url 'core:hotel_location_manage' %}" class="ms-2 fw-bold">Set pickup location &rarr;</a>
+  </div>
+{% endif %}
 
 <div class="fb-strip">
   <div><b>{{ live_count }}</b><span>live now</span></div>
-  <div><b>{{ servings_on_offer }}</b><span>servings on offer</span></div>
+  <div><b>{{ total_donated_servings }}</b><span>total donated</span></div>
+  <div><b>{{ servings_on_offer }}</b><span>remaining available</span></div>
+  <div><b>{{ collected_servings }}</b><span>picked up, all time</span></div>
   <div class="{% if pending_count %}is-attn{% endif %}"><b>{{ pending_count }}</b><span>{% if pending_count %}<a href="{% url 'core:hotel_requests' %}">waiting on you</a>{% else %}waiting on you{% endif %}</span></div>
-  <div><b>{{ collected_servings }}</b><span>servings collected, all time</span></div>
 </div>
 
 {% if listings %}
@@ -25,12 +37,32 @@
             <h3 class="fb-docket__title"><a href="{% url 'core:listing_detail' listing.pk %}">{{ listing.display_title }}</a></h3>
             <p class="fb-docket__from"><span>Listing #{{ listing.pk }}</span><span>{% icon "clock" 15 %}safe until {{ listing.safe_until|date:"d M, H:i" }}</span></p>
           </div>
-          <div class="fb-docket__servings"><b>{{ listing.servings_available }}<span class="fb-muted" style="font-size:1rem;font-weight:600"> / {{ listing.total_servings }}</span></b><small>servings left</small></div>
+          <div class="fb-docket__servings">
+            <b>{{ listing.servings_available }}<span class="fb-muted" style="font-size:1rem;font-weight:600"> / {{ listing.total_servings }}</span></b>
+            <small>remaining · {{ listing.picked_up_servings }} picked up</small>
+          </div>
         </div>
         <div class="fb-docket__chips">
           {% listing_status_badge listing %}
           {% for value, label in listing.category_choices %}<span class="fb-chip fb-chip--{{ value }}"><i></i>{{ label }}</span>{% endfor %}
         </div>
+        {% if listing.requests.all %}
+          <div class="mt-3 pt-2 border-top small">
+            <strong class="d-block mb-1">Per-NGO requests &amp; tracking:</strong>
+            <div class="d-flex flex-column gap-1">
+              {% for req in listing.requests.all %}
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 py-1">
+                  <span>
+                    <b>{{ req.recipient_name }}</b> · Requested: {{ req.amount }}
+                    {% if req.allocated_servings %} · Allocated: {{ req.allocated_servings }}{% endif %}
+                    {% if req.pickup_record %} · Picked up: {{ req.pickup_record.picked_up_servings }}{% endif %}
+                  </span>
+                  <span>{% request_status_badge req.status %}</span>
+                </div>
+              {% endfor %}
+            </div>
+          </div>
+        {% endif %}
       </div>
       <div class="fb-docket__stub">
         {% if listing.is_live %}{% include "partials/clock.html" with listing=listing %}{% else %}<span class="fb-muted fb-small">{% if listing.removal_reason %}Removed: {{ listing.removal_reason }}{% elif listing.cancel_reason %}Closed: {{ listing.cancel_reason }}{% else %}Finished{% endif %}</span>{% endif %}
