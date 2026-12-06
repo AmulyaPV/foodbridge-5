@@ -90,7 +90,7 @@ def issue_code(pickup_request):
 @transaction.atomic
 def regenerate_code(pickup_request_id, actor):
     """The recipient lost or leaked their code. Old code stops working at once; the guess counter is NOT reset."""
-    request = PickupRequest.objects.select_for_update().select_related("handover").get(pk=pickup_request_id)
+    request = PickupRequest.objects.select_for_update(of=("self",)).select_related("handover").get(pk=pickup_request_id)
     handover = request.handover
     if request.status not in LIVE_STATUSES:
         raise FoodBridgeError("This pickup is no longer active.")
@@ -131,7 +131,7 @@ def confirm_handover(pickup_request_id, entered_code, actor, ip=None, latitude=N
     failure = None
     with transaction.atomic():
         request = (
-            PickupRequest.objects.select_for_update()
+            PickupRequest.objects.select_for_update(of=("self",))
             .select_related("listing", "listing__hotel", "ngo__user", "individual__user")
             .get(pk=pickup_request_id)
         )
@@ -243,7 +243,7 @@ def confirm_handover(pickup_request_id, entered_code, actor, ip=None, latitude=N
 def unlock_handover(pickup_request_id, actor):
     """Admin only (enforced in the view). Resets the counter AND issues a new code, so anything a
     guesser learned about the old one is worthless."""
-    request = PickupRequest.objects.select_for_update().select_related("handover", "ngo__user", "individual__user").get(pk=pickup_request_id)
+    request = PickupRequest.objects.select_for_update(of=("self",)).select_related("handover", "ngo__user", "individual__user").get(pk=pickup_request_id)
     handover = request.handover
     if handover.status != CodeStatus.LOCKED:
         raise FoodBridgeError("This pickup isn't locked.")

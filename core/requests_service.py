@@ -330,7 +330,7 @@ def decide_request(pickup_request_id, actor, action="approve_all", item_decision
     - reject: rejects whole request.
     """
     request = (
-        PickupRequest.objects.select_for_update()
+        PickupRequest.objects.select_for_update(of=("self",))
         .select_related("listing__hotel__user", "ngo__user", "individual__user")
         .get(pk=pickup_request_id)
     )
@@ -495,7 +495,7 @@ def respond_to_proposal(pickup_request_id, recipient_user, accept=True):
     - Checks proposal expiry: rejects if past proposal_expires_at or safe_until.
     """
     request = (
-        PickupRequest.objects.select_for_update()
+        PickupRequest.objects.select_for_update(of=("self",))
         .select_related("listing__hotel__user", "ngo__user", "individual__user")
         .get(pk=pickup_request_id)
     )
@@ -604,7 +604,7 @@ def cancel_request(pickup_request_id, actor, reason="", notify_other_side=True):
     - Idempotent: repeat call returns cleanly.
     """
     request = (
-        PickupRequest.objects.select_for_update()
+        PickupRequest.objects.select_for_update(of=("self",))
         .select_related("listing__hotel__user", "ngo__user", "individual__user")
         .get(pk=pickup_request_id)
     )
@@ -678,7 +678,7 @@ def mark_on_the_way(pickup_request_id, actor=None, eta_minutes=None, latitude=No
 
     with transaction.atomic():
         request = (
-            PickupRequest.objects.select_for_update()
+            PickupRequest.objects.select_for_update(of=("self",))
             .select_related("listing__hotel__user", "ngo__user", "individual__user")
             .get(pk=pickup_request_id)
         )
@@ -727,7 +727,7 @@ def confirm_pickup(pickup_request_id, actor, picked_up_servings=None, latitude=N
     - Logs RequestStatusHistory with optional real device coordinates.
     """
     request = (
-        PickupRequest.objects.select_for_update()
+        PickupRequest.objects.select_for_update(of=("self",))
         .select_related("listing__hotel__user", "ngo__user", "individual__user")
         .get(pk=pickup_request_id)
     )
@@ -838,7 +838,7 @@ def transition_request_status(
     with real device coordinates (when provided).
     """
     request = (
-        PickupRequest.objects.select_for_update()
+        PickupRequest.objects.select_for_update(of=("self",))
         .select_related("listing__hotel__user", "ngo__user", "individual__user")
         .get(pk=pickup_request_id)
     )

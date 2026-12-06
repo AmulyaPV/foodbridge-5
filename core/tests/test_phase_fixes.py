@@ -381,3 +381,75 @@ class LocationAndDashboardAccuracyTests(TestCase):
         forbidden = hotel_client.get(reverse("core:ngo_dashboard"))
         self.assertEqual(forbidden.status_code, 403)
         self.assertContains(forbidden, reverse("accounts:home"), status_code=403)
+
+    def test_quick_confirm_and_decide_views_two_items(self):
+        """Covers Quick Confirm All, Approve All As Requested, and Submit Decision (exact quantities)."""
+        # 1. Quick Confirm All (/hotel/requests/<pk>/confirm/)
+        listing1 = _make_listing(
+            self.hotel,
+            total=50,
+            items=[
+                {"name": "veg biriyani", "category": "veg", "quantity": 40, "unit": "servings"},
+                {"name": "puri", "category": "veg", "quantity": 10, "unit": "servings"},
+            ],
+        )
+        i1, i2 = list(listing1.items.order_by("id"))
+        req1 = create_request(listing1, self.ngo.profile, item_quantities={i1.id: 20, i2.id: 5})
+
+        hotel_client = Client()
+        hotel_client.force_login(self.hotel)
+        r_confirm = hotel_client.post(reverse("core:request_confirm", args=[req1.pk]))
+        self.assertEqual(r_confirm.status_code, 302)
+        req1.refresh_from_db()
+        self.assertEqual(req1.status, RequestStatus.CONFIRMED)
+        self.assertTrue(hasattr(req1, "handover"))
+        i1.refresh_from_db()
+        i2.refresh_from_db()
+        self.assertEqual(i1.remaining_quantity, Decimal("20"))
+        self.assertEqual(i2.remaining_quantity, Decimal("5"))
+
+        # 2. Approve All As Requested (/hotel/requests/<pk>/decide/ action=approve_all)
+        req2 = create_request(listing1, create_ngo(approved=True).profile, item_quantities={i1.id: 10, i2.id: 5})
+        r_approve_all = hotel_client.post(
+            reverse("core:hotel_decide_request", args=[req2.pk]),
+            {"action": "approve_all"},
+        )
+        self.assertEqual(r_approve_all.status_code, 302)
+        req2.refresh_from_db()
+        self.assertEqual(req2.status, RequestStatus.CONFIRMED)
+        self.assertTrue(hasattr(req2, "handover"))
+
+        # 3. Submit Decision with exact requested decimal strings (/hotel/requests/<pk>/decide/)
+        req3 = create_request(listing1, create_ngo(approved=True).profile, item_quantities={i1.id: 10})
+        ri3 = req3.items.first()
+        r_submit = hotel_client.post(
+            reverse("core:hotel_decide_request", args=[req3.pk]),
+            {
+                "action": "partial_decide",
+                f"item_action_{ri3.id}": "approve",
+                f"item_qty_{ri3.id}": "10.00",
+            },
+        )
+        self.assertEqual(r_submit.status_code, 302)
+        req3.refresh_from_db()
+        self.assertEqual(req3.status, RequestStatus.CONFIRMED)
+
+    def test_select_for_update_with_nullable_relations_uses_of_self(self):
+        """PostgreSQL rejects FOR UPDATE on LEFT OUTER JOIN unless of=('self',) is specified."""
+        from pathlib import Path
+        import re
+
+        qs = (
+            PickupRequest.objects.select_for_update(of=("self",))
+            .select_related("listing__hotel__user", "ngo__user", "individual__user")
+        )
+        self.assertEqual(qs.query.select_for_update_of, ("self",))
+
+        service_dir = Path(__file__).resolve().parent.parent
+        bad_calls = []
+        pattern = re.compile(r"\.select_for_update\(\s*\)\s*\.select_related\([^)]*(?:ngo__|individual__|handover)")
+        for path in service_dir.glob("*_service.py"):
+            text = path.read_text(encoding="utf-8")
+            if pattern.search(text):
+                bad_calls.append(path.name)
+        self.assertEqual(bad_calls, [])

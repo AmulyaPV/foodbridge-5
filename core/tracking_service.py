@@ -27,7 +27,7 @@ def start_tracking_session(pickup_request_id, recipient_user):
     """Starts or resumes a tracking session for an approved pickup request."""
     with transaction.atomic():
         req = (
-            PickupRequest.objects.select_for_update()
+            PickupRequest.objects.select_for_update(of=("self",))
             .select_related("listing__hotel__user", "ngo__user", "individual__user")
             .get(pk=pickup_request_id)
         )
@@ -111,7 +111,7 @@ def update_tracking_location(pickup_request_id, recipient_user, latitude, longit
 
     with transaction.atomic():
         req = (
-            PickupRequest.objects.select_for_update()
+            PickupRequest.objects.select_for_update(of=("self",))
             .select_related("listing__hotel__user", "ngo__user", "individual__user")
             .get(pk=pickup_request_id)
         )
@@ -192,7 +192,7 @@ def stop_tracking_session(pickup_request_id, user, reason="user_stopped"):
     """Stops tracking voluntarily or due to cancellation/completion."""
     with transaction.atomic():
         req = (
-            PickupRequest.objects.select_for_update()
+            PickupRequest.objects.select_for_update(of=("self",))
             .select_related("listing__hotel__user", "ngo__user", "individual__user")
             .get(pk=pickup_request_id)
         )

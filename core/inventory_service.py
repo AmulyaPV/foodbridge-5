@@ -99,7 +99,7 @@ def allocate_item_quantity(request_item_id, quantity_to_allocate, actor=None, no
         return None
 
     req_item = (
-        PickupRequestItem.objects.select_for_update()
+        PickupRequestItem.objects.select_for_update(of=("self",))
         .select_related("food_item", "pickup_request__listing")
         .get(pk=request_item_id)
     )
@@ -159,7 +159,7 @@ def restore_item_quantity(request_item_id, actor=None, note=""):
     Can only restore if an ALLOCATE occurred and final_allocated_quantity > 0.
     """
     req_item = (
-        PickupRequestItem.objects.select_for_update()
+        PickupRequestItem.objects.select_for_update(of=("self",))
         .select_related("food_item", "pickup_request__listing")
         .get(pk=request_item_id)
     )
