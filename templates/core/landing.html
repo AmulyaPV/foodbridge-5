@@ -7,9 +7,13 @@
     <h1>Food that's left over shouldn't be left out.</h1>
     <p class="fb-lede">Hotels and restaurants post what's safe to eat. NGOs and people who need food claim it, and collect before the clock runs out.</p>
     <div class="fb-hero__cta">
-      <a href="{% url 'accounts:register_hotel' %}" class="btn btn-fb-amber btn-lg-tap">I have food to give</a>
-      <a href="{% url 'accounts:register_ngo' %}" class="btn btn-fb-outline btn-lg-tap">We're an NGO</a>
-      <a href="{% url 'accounts:register_individual' %}" class="btn btn-fb-outline btn-lg-tap">I need food</a>
+      {% if user.is_authenticated %}
+        <a href="{% url 'accounts:home' %}" class="btn btn-fb-amber btn-lg-tap">Go to my dashboard &rarr;</a>
+      {% else %}
+        <a href="{% url 'accounts:register_hotel' %}" class="btn btn-fb-amber btn-lg-tap">I have food to give</a>
+        <a href="{% url 'accounts:register_ngo' %}" class="btn btn-fb-outline btn-lg-tap">We're an NGO</a>
+        <a href="{% url 'accounts:register_individual' %}" class="btn btn-fb-outline btn-lg-tap">I need food</a>
+      {% endif %}
     </div>
   </div>
 
@@ -30,7 +34,13 @@
       <h2 class="fb-section-title mb-1">Live surplus food postings</h2>
       <p class="fb-muted mb-0">Food currently available for pickup from registered hotels and donors.</p>
     </div>
-    <a href="{% url 'core:ngo_dashboard' %}" class="btn btn-fb-primary btn-sm">View all in food feed &rarr;</a>
+    {% if user.is_authenticated and user.is_hotel %}
+      <a href="{% url 'core:hotel_dashboard' %}" class="btn btn-fb-primary btn-sm">My listings &rarr;</a>
+    {% elif user.is_authenticated and user.is_admin_role %}
+      <a href="{% url 'console:listings' %}" class="btn btn-fb-primary btn-sm">Manage all listings &rarr;</a>
+    {% else %}
+      <a href="{% url 'core:ngo_dashboard' %}" class="btn btn-fb-primary btn-sm">View all in food feed &rarr;</a>
+    {% endif %}
   </div>
   <div class="fb-rail mt-3">
     {% for listing in live_listings %}

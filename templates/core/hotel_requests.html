@@ -41,7 +41,7 @@
       <div class="fb-row">
         <a href="{% url 'core:hotel_decide_request' r.pk %}" class="btn btn-fb-primary">{% icon "check" 18 %}Review & Decide Items</a>
         <form method="post" action="{% url 'core:request_confirm' r.pk %}" class="d-inline">{% csrf_token %}<button type="submit" class="btn btn-fb-outline btn-sm">Quick Confirm All</button></form>
-        <a href="{% url 'core:conversation_detail' r.conversations.first.pk|default:0 %}" class="btn btn-fb-ghost btn-sm">{% icon "message" 16 %}Chat</a>
+        <a href="{% url 'core:request_chat' r.pk %}" class="btn btn-fb-ghost btn-sm">{% icon "message" 16 %}Chat</a>
         <a href="{% url 'core:request_reject' r.pk %}" class="btn btn-fb-ghost text-danger btn-sm">Decline</a>
       </div>
     </div>
@@ -103,7 +103,7 @@
         {% if r.is_live %}
           <a href="{% url 'core:confirm_handover' r.pk %}" class="btn btn-fb-amber">{% icon "lock" 18 %}Enter pickup code</a>
         {% endif %}
-        <a href="{% url 'core:conversation_detail' r.conversations.first.pk|default:0 %}" class="btn btn-fb-outline btn-sm">{% icon "message" 16 %}Chat</a>
+        <a href="{% url 'core:request_chat' r.pk %}" class="btn btn-fb-outline btn-sm">{% icon "message" 16 %}Chat</a>
         {% if r.status != "picked_up" and r.status != "in_transit" %}
           <form method="post" action="{% url 'core:request_cancel' r.pk %}" onsubmit="return confirm('Cancel this confirmed pickup? The servings go back on the listing.');">{% csrf_token %}<input type="hidden" name="reason" value="Cancelled by the hotel"><button type="submit" class="btn btn-fb-ghost">Cancel pickup</button></form>
         {% endif %}

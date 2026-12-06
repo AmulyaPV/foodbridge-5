@@ -357,3 +357,27 @@ class LocationAndDashboardAccuracyTests(TestCase):
         self.assertEqual(rep["servings_redistributed"], 20)
         self.assertEqual(rep["servings_allocated"], 20)
         self.assertEqual(rep["servings_remaining"], 80)
+
+    def test_role_aware_landing_links_and_request_chat_route(self):
+        listing = _make_listing(self.hotel, total=50)
+        req = create_request(listing, self.ngo.profile, amount=10)
+
+        hotel_client = Client()
+        hotel_client.force_login(self.hotel)
+        landing_resp = hotel_client.get(reverse("core:landing"))
+        self.assertEqual(landing_resp.status_code, 200)
+        self.assertContains(landing_resp, reverse("core:hotel_dashboard"))
+        self.assertNotContains(landing_resp, "View all in food feed")
+
+        chat_resp = hotel_client.get(reverse("core:request_chat", args=[req.pk]))
+        self.assertEqual(chat_resp.status_code, 302)
+        self.assertIn("/messages/", chat_resp.url)
+
+        stranger = create_ngo(approved=True)
+        stranger_client = Client()
+        stranger_client.force_login(stranger)
+        self.assertEqual(stranger_client.get(reverse("core:request_chat", args=[req.pk])).status_code, 403)
+        # 403 page links to dashboard for authenticated users
+        forbidden = hotel_client.get(reverse("core:ngo_dashboard"))
+        self.assertEqual(forbidden.status_code, 403)
+        self.assertContains(forbidden, reverse("accounts:home"), status_code=403)

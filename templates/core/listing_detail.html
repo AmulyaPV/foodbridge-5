@@ -151,7 +151,7 @@
         <p>{{ my_request.amount }} servings {% request_status_badge my_request.status %}</p>
         <div class="d-flex gap-2">
           <a href="{% url 'core:my_requests' %}" class="btn btn-fb-primary btn-sm">Open my requests</a>
-          <a href="{% url 'core:conversation_detail' my_request.conversations.first.pk|default:0 %}" class="btn btn-fb-outline btn-sm">{% icon "message" 16 %}Chat</a>
+          <a href="{% url 'core:request_chat' my_request.pk %}" class="btn btn-fb-outline btn-sm">{% icon "message" 16 %}Chat</a>
         </div>
       </section>
     {% elif not user.is_authenticated and listing.is_live %}

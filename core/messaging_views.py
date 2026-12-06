@@ -196,6 +196,22 @@ def contact_hotel_for_listing(request, pk):
 
 
 @login_required
+def request_chat(request, pk):
+    """Opens or creates the coordination conversation for a pickup request."""
+    req = get_object_or_404(
+        PickupRequest.objects.select_related("listing__hotel__user", "ngo__user", "individual__user"),
+        pk=pk,
+    )
+    user = request.user
+    is_hotel = req.listing.hotel.user_id == user.pk
+    is_recipient = req.recipient_user.pk == user.pk
+    if not (is_hotel or is_recipient or user.is_admin_role):
+        raise PermissionDenied("You do not have access to this request conversation.")
+    conv = get_or_create_request_conversation(req)
+    return redirect("core:conversation_detail", pk=conv.pk)
+
+
+@login_required
 @require_POST
 def propose_pickup_time(request, pk):
     """Propose or update a planned pickup time inside conversation."""

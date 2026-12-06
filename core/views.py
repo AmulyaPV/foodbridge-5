@@ -56,6 +56,7 @@ from .messaging_views import (
     hotel_decide_request,
     propose_pickup_time,
     recipient_review_proposal,
+    request_chat,
 )
 
 

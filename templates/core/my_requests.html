@@ -86,7 +86,7 @@
         <div class="fb-row">
           <a href="{% url 'core:request_directions' r.pk %}" class="btn btn-fb-primary btn-sm">{% icon "route" 18 %}Directions & GPS</a>
           <a href="{% if r.listing.hotel.has_pin %}https://www.google.com/maps/dir/?api=1&destination={{ r.listing.hotel.latitude }},{{ r.listing.hotel.longitude }}{% else %}https://www.google.com/maps/search/?api=1&query={{ r.listing.location_text|urlencode }}{% endif %}" target="_blank" rel="noopener" class="btn btn-fb-outline btn-sm">Google Maps</a>
-          <a href="{% url 'core:conversation_detail' r.conversations.first.pk|default:0 %}" class="btn btn-fb-outline btn-sm">{% icon "message" 16 %}Chat</a>
+          <a href="{% url 'core:request_chat' r.pk %}" class="btn btn-fb-outline btn-sm">{% icon "message" 16 %}Chat</a>
           {% if r.status == "confirmed" or r.status == "partially_approved" %}
             <form method="post" action="{% url 'core:request_status_update' r.pk %}" class="d-inline" data-capture-gps>
               {% csrf_token %}
@@ -130,7 +130,7 @@
         </div>
       {% elif r.status == "requested" or r.status == "revision_proposed" %}
         <div class="fb-row">
-          <a href="{% url 'core:conversation_detail' r.conversations.first.pk|default:0 %}" class="btn btn-fb-outline btn-sm">{% icon "message" 16 %}Chat with Donor</a>
+          <a href="{% url 'core:request_chat' r.pk %}" class="btn btn-fb-outline btn-sm">{% icon "message" 16 %}Chat with Donor</a>
           <form method="post" action="{% url 'core:request_cancel' r.pk %}">{% csrf_token %}<button type="submit" class="btn btn-fb-ghost btn-sm">Cancel request</button></form>
         </div>
       {% endif %}

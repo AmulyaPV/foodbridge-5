@@ -21,6 +21,6 @@ a:focus-visible{outline:3px solid #1b2650;outline-offset:2px}
 <body>
 <div class="ticket"><div class="bar"></div>
 <div class="in"><p class="code">{% block code %}{% endblock %}</p><h1>{% block heading %}{% endblock %}</h1><p>{% block body %}{% endblock %}</p></div>
-<div class="stub"><a href="/">Back to FoodBridge</a></div></div>
+<div class="stub">{% block actions %}<a href="/">Back to FoodBridge</a>{% endblock %}</div></div>
 </body>
 </html>

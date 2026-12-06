@@ -42,6 +42,7 @@ urlpatterns = [
     path("messages/<int:pk>/send/", views.api_send_message, name="api_send_message"),
     path("messages/<int:pk>/poll/", views.api_poll_messages, name="api_poll_messages"),
     path("food/<int:pk>/contact/", views.contact_hotel_for_listing, name="contact_hotel_for_listing"),
+    path("requests/<int:pk>/chat/", views.request_chat, name="request_chat"),
     path("requests/<int:pk>/propose-time/", views.propose_pickup_time, name="propose_pickup_time"),
     path("hotel/requests/<int:pk>/decide/", views.hotel_decide_request, name="hotel_decide_request"),
     path("ngo/requests/<int:pk>/proposal/", views.recipient_review_proposal, name="recipient_review_proposal"),

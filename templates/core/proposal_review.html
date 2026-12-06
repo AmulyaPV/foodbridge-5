@@ -73,7 +73,7 @@
             <button type="submit" name="decision" value="decline" class="btn btn-fb-ghost text-danger px-4" onclick="return confirm('Decline this proposal?');">
               Decline Proposal
             </button>
-            <a href="{% url 'core:conversation_detail' pickup_request.conversations.first.pk|default:0 %}" class="btn btn-outline-secondary">
+            <a href="{% url 'core:request_chat' pickup_request.pk %}" class="btn btn-outline-secondary">
               {% icon "message" 18 %} Chat with Hotel First
             </a>
           </div>

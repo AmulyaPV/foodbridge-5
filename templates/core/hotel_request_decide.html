@@ -111,7 +111,7 @@
       </form>
 
       <hr>
-      <a href="{% url 'core:conversation_detail' pickup_request.conversations.first.pk|default:0 %}" class="btn btn-fb-ghost w-100">
+      <a href="{% url 'core:request_chat' pickup_request.pk %}" class="btn btn-fb-ghost w-100">
         {% icon "message" 18 %} Open Chat with Recipient
       </a>
     </div>

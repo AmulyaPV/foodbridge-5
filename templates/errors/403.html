@@ -2,4 +2,12 @@
 {% block title %}You can't open this page{% endblock %}
 {% block code %}403{% endblock %}
 {% block heading %}You can't open this page{% endblock %}
-{% block body %}Your account doesn't have access to it. If you think it should, log in with the right account.{% endblock %}
+{% block body %}Your account doesn't have access to this page. Open your own dashboard or log in with the matching account.{% endblock %}
+{% block actions %}
+  {% if user.is_authenticated %}
+    <a href="{% url 'accounts:home' %}">Go to my dashboard</a>
+    <a href="/" style="background:transparent;border:2px solid #1b2650;margin-left:.5rem">Home</a>
+  {% else %}
+    <a href="/">Back to FoodBridge</a>
+  {% endif %}
+{% endblock %}
