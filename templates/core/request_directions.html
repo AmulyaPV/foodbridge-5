@@ -31,7 +31,7 @@
       <p class="mb-3"><b>Contact phone:</b> {{ hotel.phone }}</p>
 
       <div class="d-grid gap-2 mb-3">
-        <a href="https://www.google.com/maps/dir/?api=1&destination={{ destination_str }}&travelmode=driving" target="_blank" rel="noopener" class="btn btn-fb-primary btn-lg-tap d-flex align-items-center justify-content-center gap-2">
+        <a href="https://www.google.com/maps/dir/?api=1&destination={% if hotel.has_pin %}{{ hotel.latitude }},{{ hotel.longitude }}{% else %}{{ listing.location_text|urlencode }}{% endif %}&travelmode=driving" target="_blank" rel="noopener" class="btn btn-fb-primary btn-lg-tap d-flex align-items-center justify-content-center gap-2">
           {% icon "route" 18 %} Open in Google Maps
         </a>
         <button type="button" id="btn-get-directions" class="btn btn-fb-outline btn-lg-tap d-flex align-items-center justify-content-center gap-2">
@@ -64,7 +64,9 @@
         <h2 class="h5 mb-0">Route &amp; Live Map</h2>
         <div id="route-stats" class="badge bg-light text-dark border">Checking route...</div>
       </div>
-      <div id="directions-map" class="fb-map" style="height: clamp(280px, 48vh, 440px);"></div>
+      {% if MAPS_ENABLED %}
+        <div id="directions-map" class="fb-map" style="height: clamp(280px, 48vh, 440px);"></div>
+      {% endif %}
       <div id="directions-fallback-note" class="mt-2 small text-muted">
         {% if not MAPS_ENABLED %}
           <div class="alert alert-secondary mt-2 mb-0">
@@ -96,8 +98,8 @@
 <script>
 window.FB_PICKUP_DATA = {
   requestId: {{ pickup_request.pk }},
-  hotelLat: {{ hotel.latitude|default:"null" }},
-  hotelLng: {{ hotel.longitude|default:"null" }},
+  hotelLat: {{ hotel.latitude|default_if_none:"null" }},
+  hotelLng: {{ hotel.longitude|default_if_none:"null" }},
   hotelName: "{{ hotel.name|escapejs }}",
   hotelAddress: "{{ hotel.address|escapejs }}",
   recipientLat: {% if recipient and recipient.has_pin %}{{ recipient.latitude }}{% else %}null{% endif %},

@@ -1,7 +1,8 @@
 """Service functions for live GPS pickup tracking."""
 import logging
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
+from django.http import Http404
 from django.utils import timezone
 from django.core.cache import cache
 
@@ -26,18 +27,21 @@ ARRIVAL_THRESHOLD_METERS = 150
 def start_tracking_session(pickup_request_id, recipient_user):
     """Starts or resumes a tracking session for an approved pickup request."""
     with transaction.atomic():
-        req = (
-            PickupRequest.objects.select_for_update(of=("self",))
-            .select_related("listing__hotel__user", "ngo__user", "individual__user")
-            .get(pk=pickup_request_id)
-        )
+        try:
+            req = (
+                PickupRequest.objects.select_for_update(of=("self",))
+                .select_related("listing__hotel__user", "ngo__user", "individual__user")
+                .get(pk=pickup_request_id)
+            )
+        except PickupRequest.DoesNotExist:
+            raise Http404("Pickup request not found.")
         # Verify ownership
         is_owner = (
             (req.ngo and req.ngo.user == recipient_user)
             or (req.individual and req.individual.user == recipient_user)
         )
         if not is_owner:
-            raise FoodBridgeError("You do not own this pickup request.")
+            raise PermissionDenied("You do not own this pickup request.")
 
         # Verify eligible status
         if req.status not in (
@@ -110,17 +114,20 @@ def update_tracking_location(pickup_request_id, recipient_user, latitude, longit
     cache.set(cache_key, "1", timeout=RATE_LIMIT_SECONDS)
 
     with transaction.atomic():
-        req = (
-            PickupRequest.objects.select_for_update(of=("self",))
-            .select_related("listing__hotel__user", "ngo__user", "individual__user")
-            .get(pk=pickup_request_id)
-        )
+        try:
+            req = (
+                PickupRequest.objects.select_for_update(of=("self",))
+                .select_related("listing__hotel__user", "ngo__user", "individual__user")
+                .get(pk=pickup_request_id)
+            )
+        except PickupRequest.DoesNotExist:
+            raise Http404("Pickup request not found.")
         is_owner = (
             (req.ngo and req.ngo.user == recipient_user)
             or (req.individual and req.individual.user == recipient_user)
         )
         if not is_owner:
-            raise FoodBridgeError("You do not own this pickup request.")
+            raise PermissionDenied("You do not own this pickup request.")
 
         session = req.tracking_sessions.filter(
             status__in=[
@@ -191,18 +198,21 @@ def update_tracking_location(pickup_request_id, recipient_user, latitude, longit
 def stop_tracking_session(pickup_request_id, user, reason="user_stopped"):
     """Stops tracking voluntarily or due to cancellation/completion."""
     with transaction.atomic():
-        req = (
-            PickupRequest.objects.select_for_update(of=("self",))
-            .select_related("listing__hotel__user", "ngo__user", "individual__user")
-            .get(pk=pickup_request_id)
-        )
+        try:
+            req = (
+                PickupRequest.objects.select_for_update(of=("self",))
+                .select_related("listing__hotel__user", "ngo__user", "individual__user")
+                .get(pk=pickup_request_id)
+            )
+        except PickupRequest.DoesNotExist:
+            raise Http404("Pickup request not found.")
         is_recipient = (
             (req.ngo and req.ngo.user == user)
             or (req.individual and req.individual.user == user)
         )
         is_hotel = (req.listing.hotel.user == user)
         if not (is_recipient or is_hotel or user.is_staff or user.is_admin_role):
-            raise FoodBridgeError("Permission denied to stop tracking.")
+            raise PermissionDenied("Permission denied to stop tracking.")
 
         sessions = req.tracking_sessions.filter(
             status__in=[

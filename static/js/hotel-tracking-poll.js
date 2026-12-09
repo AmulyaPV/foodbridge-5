@@ -45,7 +45,12 @@
     if (card && data.request_status_display) {
       var reqBadge = card.querySelector(".req-live-status");
       if (reqBadge) {
-        reqBadge.textContent = data.request_status_display;
+        var innerReqBadge = reqBadge.querySelector(".fb-badge");
+        if (innerReqBadge) {
+          innerReqBadge.textContent = data.request_status_display;
+        } else {
+          reqBadge.textContent = data.request_status_display;
+        }
       }
     }
 

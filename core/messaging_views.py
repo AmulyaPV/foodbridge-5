@@ -186,9 +186,17 @@ def api_poll_messages(request, pk):
 @login_required
 def contact_hotel_for_listing(request, pk):
     """Opens or starts a listing enquiry chat with the hotel."""
+    user = request.user
+    if not (user.is_recipient or user.is_hotel or user.is_admin_role):
+        raise PermissionDenied("You cannot message hotels from this account.")
+    if user.role != Role.ADMIN and not user.is_verified:
+        return redirect("accounts:status")
     listing = get_object_or_404(FoodListing, pk=pk)
+    if user.is_recipient and listing.is_live and not listing.visible_to(user.profile):
+        messages.info(request, "This listing isn't open to you yet.")
+        return redirect("core:ngo_dashboard")
     try:
-        conv = get_or_create_listing_enquiry(listing, request.user)
+        conv = get_or_create_listing_enquiry(listing, user)
         return redirect("core:conversation_detail", pk=conv.pk)
     except FoodBridgeError as e:
         messages.error(request, str(e))
@@ -215,30 +223,43 @@ def request_chat(request, pk):
 @require_POST
 def propose_pickup_time(request, pk):
     """Propose or update a planned pickup time inside conversation."""
-    req = get_object_or_404(PickupRequest, pk=pk)
-    proposed_time_str = request.POST.get("proposed_time")
+    req = get_object_or_404(
+        PickupRequest.objects.select_related("listing__hotel__user", "ngo__user", "individual__user"),
+        pk=pk,
+    )
+    user = request.user
+    is_hotel = req.listing.hotel.user_id == user.pk
+    is_recipient = req.recipient_user.pk == user.pk
+    if not (is_hotel or is_recipient or user.is_admin_role):
+        raise PermissionDenied("You do not have permission to propose a pickup time for this request.")
+
+    conv = get_or_create_request_conversation(req)
+    proposed_time_str = (request.POST.get("proposed_time") or "").strip()
     notes = request.POST.get("notes", "").strip()
 
     if not proposed_time_str:
         messages.error(request, "Please choose a pickup time.")
-        return redirect("core:my_requests")
+        return redirect("core:conversation_detail", pk=conv.pk)
 
-    try:
-        prop = PickupProposal.objects.create(
-            pickup_request=req,
-            proposed_by=request.user,
-            proposed_time=proposed_time_str,
-            notes=notes,
-        )
-        conv = get_or_create_request_conversation(req)
-        post_system_event(
-            conv.id,
-            f"{request.user.display_name} proposed pickup time: {prop.proposed_time.strftime('%d %b, %H:%M')}. Notes: {notes or 'None'}",
-        )
-        messages.success(request, "Pickup proposal sent.")
-    except Exception as e:
-        messages.error(request, f"Could not schedule proposal: {e}")
+    from django.utils.dateparse import parse_datetime
+    proposed_dt = parse_datetime(proposed_time_str)
+    if proposed_dt is None:
+        messages.error(request, "Please enter a valid date and time.")
+        return redirect("core:conversation_detail", pk=conv.pk)
+    if timezone.is_naive(proposed_dt):
+        proposed_dt = timezone.make_aware(proposed_dt)
 
+    prop = PickupProposal.objects.create(
+        pickup_request=req,
+        proposed_by=user,
+        proposed_time=proposed_dt,
+        notes=notes[:300],
+    )
+    post_system_event(
+        conv.id,
+        f"{user.display_name} proposed pickup time: {timezone.localtime(prop.proposed_time).strftime('%d %b, %H:%M')}. Notes: {notes or 'None'}",
+    )
+    messages.success(request, "Pickup proposal sent.")
     return redirect("core:conversation_detail", pk=conv.pk)
 
 

@@ -153,22 +153,26 @@ def listing_create(request):
             if not items_data:
                 messages.error(request, "Add at least one food item.")
             else:
-                data = form.cleaned_data
-                listing = create_listing(
-                    hotel=profile,
-                    total_servings=data["total_servings"],
-                    pickup_window_start=_as_aware(data["pickup_window_start"]),
-                    pickup_window_end=_as_aware(data["pickup_window_end"]),
-                    safe_until=_as_aware(data["safe_until"]),
-                    items_data=items_data,
-                    photo_files=data.get("photos") or [],
-                    title=data.get("title", ""),
-                    pickup_location=data.get("pickup_location", ""),
-                    contact_phone=data.get("contact_phone", ""),
-                    storage_notes=data.get("storage_notes", ""),
-                )
-                messages.success(request, "Listing posted. Nearby NGOs are being notified.")
-                return redirect("core:listing_detail", pk=listing.pk)
+                computed_total = sum((Decimal(str(item["quantity"])) for item in items_data), Decimal("0"))
+                if computed_total < 1 or computed_total != computed_total.to_integral_value():
+                    messages.error(request, "Total item quantities must be a whole number of at least 1 serving.")
+                else:
+                    data = form.cleaned_data
+                    listing = create_listing(
+                        hotel=profile,
+                        total_servings=int(computed_total),
+                        pickup_window_start=_as_aware(data["pickup_window_start"]),
+                        pickup_window_end=_as_aware(data["pickup_window_end"]),
+                        safe_until=_as_aware(data["safe_until"]),
+                        items_data=items_data,
+                        photo_files=data.get("photos") or [],
+                        title=data.get("title", ""),
+                        pickup_location=data.get("pickup_location", ""),
+                        contact_phone=data.get("contact_phone", ""),
+                        storage_notes=data.get("storage_notes", ""),
+                    )
+                    messages.success(request, "Listing posted. Nearby NGOs are being notified.")
+                    return redirect("core:listing_detail", pk=listing.pk)
     else:
         form = ListingForm(initial={"pickup_location": profile.address, "contact_phone": profile.phone})
         formset = FoodItemFormSet(prefix="items", queryset=FoodItem.objects.none())
@@ -616,6 +620,9 @@ def listing_report(request, pk):
 def request_create(request, pk):
     profile = request.user.profile
     listing = get_object_or_404(FoodListing, pk=pk)
+    if listing.is_live and not listing.visible_to(profile):
+        messages.info(request, "This listing isn't open to you yet. The closest matches get a 10-minute first look.")
+        return redirect("core:ngo_dashboard")
     if request.method == "POST":
         idempotency_key = request.POST.get("idempotency_key", "").strip() or None
         has_item_fields = any(key.startswith("item_qty_") for key in request.POST.keys())

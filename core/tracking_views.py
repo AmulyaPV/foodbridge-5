@@ -4,7 +4,7 @@ from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.http import JsonResponse
+from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -149,7 +149,7 @@ def request_directions(request, pk):
 
     hotel = req.listing.hotel
     recipient = req.recipient
-    destination_str = f"{hotel.latitude},{hotel.longitude}" if hotel.has_pin else hotel.address
+    destination_str = f"{hotel.latitude},{hotel.longitude}" if hotel.has_pin else req.listing.location_text
 
     return render(request, "core/request_directions.html", {
         "pickup_request": req,
@@ -257,6 +257,8 @@ def api_update_request_status(request, pk):
             "step_index": updated.step_index,
             "timeline": _serialize_timeline(updated),
         })
+    except PickupRequest.DoesNotExist:
+        return JsonResponse({"error": "Pickup request not found."}, status=404)
     except PermissionDenied as e:
         return JsonResponse({"error": str(e)}, status=403)
     except (FoodBridgeError, ValueError, TypeError) as e:
@@ -275,6 +277,8 @@ def api_start_tracking(request, pk):
             "status": session.status,
             "message": "Live journey started.",
         })
+    except Http404 as e:
+        return JsonResponse({"error": str(e)}, status=404)
     except FoodBridgeError as e:
         return JsonResponse({"error": str(e)}, status=400)
     except PermissionDenied as e:
@@ -301,10 +305,12 @@ def api_update_location(request, pk):
             "distance_meters": session.last_distance_meters,
             "last_updated": session.last_updated.isoformat() if session.last_updated else None,
         })
-    except FoodBridgeError as e:
+    except Http404 as e:
+        return JsonResponse({"error": str(e)}, status=404)
+    except PermissionDenied as e:
+        return JsonResponse({"error": str(e)}, status=403)
+    except (FoodBridgeError, ValueError, TypeError) as e:
         return JsonResponse({"error": str(e)}, status=400)
-    except Exception as e:
-        return JsonResponse({"error": str(e)}, status=500)
 
 
 @require_POST
@@ -317,6 +323,10 @@ def api_stop_tracking(request, pk):
     try:
         stop_tracking_session(pk, user, reason="user_stopped")
         return JsonResponse({"success": True, "message": "Location sharing stopped."})
+    except Http404 as e:
+        return JsonResponse({"error": str(e)}, status=404)
+    except PermissionDenied as e:
+        return JsonResponse({"error": str(e)}, status=403)
     except FoodBridgeError as e:
         return JsonResponse({"error": str(e)}, status=400)
 

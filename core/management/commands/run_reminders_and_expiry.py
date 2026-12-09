@@ -5,9 +5,11 @@
 - Scheduled via cron: */5 * * * * python manage.py run_reminders_and_expiry
 """
 from django.core.management.base import BaseCommand
+from django.db import transaction
 from django.utils import timezone
 
 from core.activity import log_activity
+from core.inventory_service import restore_item_quantity
 from core.messaging_service import post_system_event
 from core.models import (
     FoodListing,
@@ -56,16 +58,29 @@ class Command(BaseCommand):
                 )
 
         # 2. Expire revision proposals past proposal_expires_at
-        stale_proposals = PickupRequest.objects.filter(
-            status=RequestStatus.REVISION_PROPOSED,
-            proposal_expires_at__lte=now,
+        stale_proposal_ids = list(
+            PickupRequest.objects.filter(
+                status=RequestStatus.REVISION_PROPOSED,
+                proposal_expires_at__lte=now,
+            ).values_list("id", flat=True)
         )
-        for req in stale_proposals:
-            req.status = RequestStatus.EXPIRED
-            req.save(update_fields=["status"])
-            req.items.filter(status=ItemRequestStatus.PARTIAL_PROPOSED).update(
-                status=ItemRequestStatus.DECLINED
-            )
+        for req_id in stale_proposal_ids:
+            with transaction.atomic():
+                req = (
+                    PickupRequest.objects.select_for_update(of=("self",))
+                    .select_related("listing", "ngo__user", "individual__user")
+                    .get(pk=req_id)
+                )
+                if req.status != RequestStatus.REVISION_PROPOSED:
+                    continue
+                for req_item in req.items.select_for_update():
+                    if req_item.final_allocated_quantity > 0:
+                        restore_item_quantity(req_item.id, actor=None, note="Restored on proposal timeout")
+                req.status = RequestStatus.EXPIRED
+                req.save(update_fields=["status"])
+                req.items.filter(status__in=[ItemRequestStatus.PARTIAL_PROPOSED, ItemRequestStatus.APPROVED]).update(
+                    status=ItemRequestStatus.DECLINED
+                )
             conv = req.conversations.first()
             if conv:
                 post_system_event(conv.id, "The revision proposal timed out and expired.")

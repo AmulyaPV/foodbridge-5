@@ -413,7 +413,18 @@ def decide_request(pickup_request_id, actor, action="approve_all", item_decision
                 continue
 
             dec_action = dec.get("action", "reject")
-            dec_qty = Decimal(str(dec.get("quantity") or "0"))
+            if dec_action == "reject":
+                dec_qty = Decimal("0")
+            else:
+                try:
+                    raw_qty = dec.get("quantity")
+                    dec_qty = Decimal(str(raw_qty if raw_qty not in (None, "") else "0"))
+                except (ValueError, TypeError, InvalidOperation):
+                    raise FoodBridgeError(f"Invalid quantity for '{req_item.food_item.name}'.")
+                if dec_qty < 0:
+                    raise FoodBridgeError(f"Quantity for '{req_item.food_item.name}' cannot be negative.")
+                if dec_qty != dec_qty.to_integral_value():
+                    raise FoodBridgeError(f"Quantity for '{req_item.food_item.name}' must be a whole number.")
 
             if dec_action == "reject" or dec_qty <= 0:
                 req_item.status = ItemRequestStatus.REJECTED
@@ -484,7 +495,6 @@ def decide_request(pickup_request_id, actor, action="approve_all", item_decision
     raise FoodBridgeError(f"Unknown action '{action}'")
 
 
-@transaction.atomic
 def respond_to_proposal(pickup_request_id, recipient_user, accept=True):
     """
     Recipient explicitly accepts or declines a revised quantity proposal.
@@ -492,107 +502,118 @@ def respond_to_proposal(pickup_request_id, recipient_user, accept=True):
       applies deductions with conditional updates, and writes ledger entries.
       If ANY item has become unavailable, rolls back everything and raises a clear error.
     - If declined: sets status to DECLINED/CANCELLED, leaves inventory completely untouched.
-    - Checks proposal expiry: rejects if past proposal_expires_at or safe_until.
+    - Checks proposal expiry: restores any pre-allocated items, commits EXPIRED, then raises.
     """
-    request = (
-        PickupRequest.objects.select_for_update(of=("self",))
-        .select_related("listing__hotel__user", "ngo__user", "individual__user")
-        .get(pk=pickup_request_id)
-    )
-    listing = FoodListing.objects.select_for_update().get(pk=request.listing_id)
-    conv = get_or_create_request_conversation(request)
-
-    if request.recipient_user != recipient_user:
-        raise FoodBridgeError("You do not have permission to respond to this proposal.")
-
-    if request.status != RequestStatus.REVISION_PROPOSED:
-        if accept and request.status in (RequestStatus.CONFIRMED, RequestStatus.PARTIALLY_APPROVED):
-            return request  # Idempotent
-        if not accept and request.status == RequestStatus.CANCELLED:
-            return request
-        raise FoodBridgeError("There is no active revision proposal for this request.")
-
-    # Expiry check
-    if request.is_proposal_expired or listing.is_past_safe_until:
-        request.status = RequestStatus.EXPIRED
-        request.save(update_fields=["status"])
-        _log_status_history(request, RequestStatus.REVISION_PROPOSED, RequestStatus.EXPIRED, actor=recipient_user, note="Proposal expired")
-        post_system_event(conv.id, "The proposal expired before being accepted.")
-        raise FoodBridgeError("This revision proposal has expired.")
-
-    old_status = request.status
-    proposed_items = list(
-        request.items.select_for_update()
-        .filter(status=ItemRequestStatus.PARTIAL_PROPOSED)
-        .select_related("food_item")
-    )
-
-    if not accept:
-        # Recipient declined
-        for item in proposed_items:
-            item.status = ItemRequestStatus.DECLINED
-            item.save(update_fields=["status", "updated_at"])
-
-        # Check if there were any previously confirmed items in this request
-        confirmed_count = request.items.filter(status=ItemRequestStatus.APPROVED).count()
-        if confirmed_count > 0:
-            request.status = RequestStatus.PARTIALLY_APPROVED
-            issue_code(request)
-        else:
-            request.status = RequestStatus.CANCELLED
-            request.cancel_reason = "Recipient declined revised quantities"
-
-        request.save(update_fields=["status", "cancel_reason"])
-        _log_status_history(request, old_status, request.status, actor=recipient_user, note="Proposal declined")
-        post_system_event(conv.id, f"{recipient_user.display_name} declined the proposed revised quantities.")
-        notify(
-            listing.hotel.user,
-            NotificationType.PROPOSAL_DECLINED,
-            f"{request.recipient_name} declined the revised proposal for listing #{listing.pk}.",
-            link="/hotel/requests/",
+    expired_error = None
+    with transaction.atomic():
+        request = (
+            PickupRequest.objects.select_for_update(of=("self",))
+            .select_related("listing__hotel__user", "ngo__user", "individual__user")
+            .get(pk=pickup_request_id)
         )
-        return request
+        listing = FoodListing.objects.select_for_update().get(pk=request.listing_id)
+        conv = get_or_create_request_conversation(request)
 
-    # Recipient accepted: Validate stock for ALL items before allocating
-    unavailable_items = []
-    for req_item in proposed_items:
-        if req_item.proposed_quantity > req_item.food_item.remaining_quantity:
-            unavailable_items.append(
-                f"'{req_item.food_item.name}' (available: {req_item.food_item.remaining_quantity}, needed: {req_item.proposed_quantity})"
+        if request.recipient_user != recipient_user:
+            raise FoodBridgeError("You do not have permission to respond to this proposal.")
+
+        if request.status != RequestStatus.REVISION_PROPOSED:
+            if accept and request.status in (RequestStatus.CONFIRMED, RequestStatus.PARTIALLY_APPROVED):
+                return request  # Idempotent
+            if not accept and request.status == RequestStatus.CANCELLED:
+                return request
+            raise FoodBridgeError("There is no active revision proposal for this request.")
+
+        # Expiry check (committed outside exception by setting expired_error)
+        if request.is_proposal_expired or listing.is_past_safe_until:
+            for req_item in request.items.select_for_update():
+                if req_item.final_allocated_quantity > 0:
+                    restore_item_quantity(req_item.id, actor=recipient_user, note="Restored on proposal expiry")
+                if req_item.status in (ItemRequestStatus.APPROVED, ItemRequestStatus.PARTIAL_PROPOSED):
+                    req_item.status = ItemRequestStatus.DECLINED
+                    req_item.save(update_fields=["status", "updated_at"])
+            request.status = RequestStatus.EXPIRED
+            request.save(update_fields=["status"])
+            _log_status_history(request, RequestStatus.REVISION_PROPOSED, RequestStatus.EXPIRED, actor=recipient_user, note="Proposal expired")
+            post_system_event(conv.id, "The proposal expired before being accepted.")
+            expired_error = "This revision proposal has expired."
+        else:
+            old_status = request.status
+            proposed_items = list(
+                request.items.select_for_update()
+                .filter(status=ItemRequestStatus.PARTIAL_PROPOSED)
+                .select_related("food_item")
             )
 
-    if unavailable_items:
-        details = ", ".join(unavailable_items)
-        raise FoodBridgeError(
-            f"Availability changed while reviewing proposal: {details}. Please decline or ask for a new proposal."
-        )
+            if not accept:
+                # Recipient declined
+                for item in proposed_items:
+                    item.status = ItemRequestStatus.DECLINED
+                    item.save(update_fields=["status", "updated_at"])
 
-    # Allocate all proposed items atomically
-    for req_item in proposed_items:
-        allocate_item_quantity(
-            req_item.id,
-            req_item.proposed_quantity,
-            actor=recipient_user,
-            note="Recipient accepted revision proposal",
-        )
-        req_item.status = ItemRequestStatus.ACCEPTED
-        req_item.save(update_fields=["status", "updated_at"])
+                # Check if there were any previously confirmed items in this request
+                confirmed_count = request.items.filter(status=ItemRequestStatus.APPROVED).count()
+                if confirmed_count > 0:
+                    request.status = RequestStatus.PARTIALLY_APPROVED
+                    issue_code(request)
+                else:
+                    request.status = RequestStatus.CANCELLED
+                    request.cancel_reason = "Recipient declined revised quantities"
 
-    request.status = RequestStatus.CONFIRMED
-    request.was_approved = True
-    request.approved_at = timezone.now()
-    request.save(update_fields=["status", "was_approved", "approved_at"])
-    issue_code(request)
+                request.save(update_fields=["status", "cancel_reason"])
+                _log_status_history(request, old_status, request.status, actor=recipient_user, note="Proposal declined")
+                post_system_event(conv.id, f"{recipient_user.display_name} declined the proposed revised quantities.")
+                notify(
+                    listing.hotel.user,
+                    NotificationType.PROPOSAL_DECLINED,
+                    f"{request.recipient_name} declined the revised proposal for listing #{listing.pk}.",
+                    link="/hotel/requests/",
+                )
+                return request
 
-    _log_status_history(request, old_status, RequestStatus.CONFIRMED, actor=recipient_user, note="Proposal accepted")
-    post_system_event(conv.id, f"{recipient_user.display_name} accepted the proposal. Pickup code is generated.")
-    notify(
-        listing.hotel.user,
-        NotificationType.PROPOSAL_ACCEPTED,
-        f"{request.recipient_name} accepted the revised proposal. Pickup is confirmed.",
-        link="/hotel/requests/",
-    )
-    return request
+            # Recipient accepted: Validate stock for ALL items before allocating
+            unavailable_items = []
+            for req_item in proposed_items:
+                if req_item.proposed_quantity > req_item.food_item.remaining_quantity:
+                    unavailable_items.append(
+                        f"'{req_item.food_item.name}' (available: {req_item.food_item.remaining_quantity}, needed: {req_item.proposed_quantity})"
+                    )
+
+            if unavailable_items:
+                details = ", ".join(unavailable_items)
+                raise FoodBridgeError(
+                    f"Availability changed while reviewing proposal: {details}. Please decline or ask for a new proposal."
+                )
+
+            # Allocate all proposed items atomically
+            for req_item in proposed_items:
+                allocate_item_quantity(
+                    req_item.id,
+                    req_item.proposed_quantity,
+                    actor=recipient_user,
+                    note="Recipient accepted revision proposal",
+                )
+                req_item.status = ItemRequestStatus.ACCEPTED
+                req_item.save(update_fields=["status", "updated_at"])
+
+            request.status = RequestStatus.CONFIRMED
+            request.was_approved = True
+            request.approved_at = timezone.now()
+            request.save(update_fields=["status", "was_approved", "approved_at"])
+            issue_code(request)
+
+            _log_status_history(request, old_status, RequestStatus.CONFIRMED, actor=recipient_user, note="Proposal accepted")
+            post_system_event(conv.id, f"{recipient_user.display_name} accepted the proposal. Pickup code is generated.")
+            notify(
+                listing.hotel.user,
+                NotificationType.PROPOSAL_ACCEPTED,
+                f"{request.recipient_name} accepted the revised proposal. Pickup is confirmed.",
+                link="/hotel/requests/",
+            )
+            return request
+
+    if expired_error:
+        raise FoodBridgeError(expired_error)
 
 
 @transaction.atomic
@@ -882,6 +903,8 @@ def transition_request_status(
         return cancel_request(request.pk, actor, reason=note or "Cancelled")
     if new_status == RequestStatus.PICKED_UP:
         return confirm_pickup(request.pk, actor, latitude=latitude, longitude=longitude, note=note)
+    if new_status == RequestStatus.COLLECTED and not PickupRecord.objects.filter(pickup_request=request).exists():
+        raise FoodBridgeError("Verify the 6-digit pickup code on Confirm Handover to mark this request collected.")
 
     old_status = request.status
     now = timezone.now()

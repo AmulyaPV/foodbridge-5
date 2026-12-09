@@ -115,9 +115,9 @@
                     <button type="button" class="btn btn-outline-secondary btn-step-down" data-target="item_qty_{{ itm.id }}">-</button>
                     <input type="number" name="item_qty_{{ itm.id }}" id="item_qty_{{ itm.id }}"
                            class="form-control text-center item-request-qty"
-                           value="0" min="0" max="{{ itm.remaining_quantity|floatformat:0 }}" step="1"
+                           value="0" min="0" max="{{ itm.remaining_quantity|floatformat:'-2' }}" step="1"
                            data-item-name="{{ itm.name }}" data-unit="{{ itm.unit }}">
-                    <button type="button" class="btn btn-outline-secondary btn-step-up" data-target="item_qty_{{ itm.id }}" data-max="{{ itm.remaining_quantity|floatformat:0 }}">+</button>
+                    <button type="button" class="btn btn-outline-secondary btn-step-up" data-target="item_qty_{{ itm.id }}" data-max="{{ itm.remaining_quantity|floatformat:'-2' }}">+</button>
                   </div>
                 </div>
               {% endfor %}
@@ -246,7 +246,7 @@ document.addEventListener("DOMContentLoaded", function() {
       const maxVal = parseFloat(this.getAttribute("data-max")) || 9999;
       const inp = document.getElementById(targetId);
       let cur = parseFloat(inp.value) || 0;
-      if (cur < maxVal) {
+      if (cur + 1 <= maxVal) {
         inp.value = cur + 1;
         updateTotal();
       }

@@ -9,7 +9,12 @@
     var reqId = box.getAttribute("data-request-id");
     var badge = document.getElementById("ngo-req-status-" + reqId);
     if (badge && res.request_status_display) {
-      badge.textContent = res.request_status_display;
+      var innerBadge = badge.querySelector(".fb-badge");
+      if (innerBadge) {
+        innerBadge.textContent = res.request_status_display;
+      } else {
+        badge.textContent = res.request_status_display;
+      }
     }
 
     var timelineEl = box.querySelector(".fb-timeline-list");
